@@ -2100,6 +2100,25 @@ void PartyRestoreItems() {
     });
 }
 
+// 1.6.20, F5 > Fix: the join catch-up on demand. Everyone's shared gear comes up to the agreed amounts and a doubled
+// upgrade comes down to them (a friend's press asks the host, which sends it to that friend).
+void PartyFixItems() {
+    gamethread::Post([] {
+        if (!coop::InSession()) return;
+        if (coop::IsHost()) {
+            for (const auto& m : coop::Members())
+                if (m.present && !m.isLocal) SendCatchUp(m.slot);
+        } else {
+            net::MsgParty m;
+            m.kind = net::PartyKind::Gift;
+            m.toSlot = 0;
+            m.arg = 1;
+            Send(std::move(m));
+        }
+        ui::Toast(ui::Tr("fix.items_done"), ui::ToastKind::Info, 4.0f);
+    });
+}
+
 void PartySaveNow() {
     gamethread::Post([] {
         if (!coop::InSession()) return;

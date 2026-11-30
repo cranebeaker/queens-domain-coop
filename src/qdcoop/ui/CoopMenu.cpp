@@ -733,6 +733,9 @@ void DrawFixTab() {
     if (ImGui::Button(Tr("fix.restore"), ImVec2(320, 0))) sync::PartyRestoreItems();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!s.inSession);
+    if (ImGui::Button(Tr("fix.items"), ImVec2(320, 0))) sync::PartyFixItems();
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!s.inSession);
     if (ImGui::Button(Tr("fix.stand_up"), ImVec2(320, 0))) sync::PartyForceStandUp();
     if (ImGui::Button(Tr("coop.leave"), ImVec2(320, 0))) {
         gamethread::Post([] {
