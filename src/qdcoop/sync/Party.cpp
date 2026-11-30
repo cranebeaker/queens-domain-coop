@@ -35,6 +35,8 @@
 #include "qdcoop/sync/Party.h"
 
 #include <Windows.h>
+#undef near   // Windows macros that clash with field names here
+#undef far
 #include <atomic>
 #include <deque>
 #include <filesystem>
@@ -223,6 +225,7 @@ State& S() {
     return s;
 }
 void NoteBigMoment();   // autosave, below
+void AddChatLine(const std::string& who, const std::string& text, bool self);   // text chat, below
 void HostSaveNow(uint8_t askedBy);
 
 bool IsFsPlayer(const SDK::UObject* o) {
