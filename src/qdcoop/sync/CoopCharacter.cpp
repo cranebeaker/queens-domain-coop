@@ -163,7 +163,15 @@ std::wstring SlotName(int slot, bool suspend, int suspendIndex) {
 
 // The folder the game's saves are in: Saved\SaveGames, or its sub-folder that holds the system save.
 fs::path SaveDir() {
-    const fs::path root = fs::path(paths::GameSaved()) / L"SaveGames";
+    // 1.6.23: the game's own Saved folder (an install that keeps saves next to the game, like the lab's copies, does
+    // not use %LOCALAPPDATA%)
+    fs::path saved = paths::GameSaved();
+    try {
+        const std::wstring dir = SDK::UKismetSystemLibrary::GetProjectSavedDirectory().ToWString();
+        if (!dir.empty()) saved = fs::path(dir);
+    } catch (...) {
+    }
+    const fs::path root = saved / L"SaveGames";
     std::error_code ec;
     fs::path best = root;
     fs::file_time_type bestTime{};
