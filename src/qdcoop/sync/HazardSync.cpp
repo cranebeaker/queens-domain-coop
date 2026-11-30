@@ -371,6 +371,12 @@ void ScanDrops(double now) {
     if (!slot) return;
     for (SDK::AActor* a : found) {
         if (s.knownDrops.count(a) || !ue::IsValid(a)) continue;
+        // 1.6.21: held, not lying on the ground (a teammate's weapon in their avatar's hand uses the weapon's pickup
+        // class: swapped next to a kill, it was sent as that enemy's loot and the weapon lay on the ground)
+        if (a->GetAttachParentActor()) {
+            s.knownDrops[a] = true;
+            continue;
+        }
         // spawned at run time: "<Class>_C_<number>". Pickups placed in a level ("Herb_Item_BP_2") that stream in
         // near a kill are not its loot.
         if (ue::Name(a).rfind(ue::Name(a->Class) + "_", 0) != 0) {
@@ -584,6 +590,10 @@ void Tick(float) {
 }
 
 }  // namespace
+
+void HazardIgnoreActor(const void* actor) {
+    if (actor) S().knownDrops[actor] = true;
+}
 
 void HazardSyncInit() {
     auto& s = S();

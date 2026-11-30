@@ -4,6 +4,7 @@
 #include "SDK/FS_ItemData_classes.hpp"
 
 #include "qdcoop/sync/Puppet.h"
+#include "qdcoop/sync/HazardSync.h"
 
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
@@ -613,6 +614,7 @@ void Puppet::ApplyWeapon() {
         return;
     }
     weapon_ = a;
+    HazardIgnoreActor(a);   // a weapon in the avatar's hand is not loot (1.6.21)
     QuietWeaponActor(a);
 
     SDK::USceneComponent* root = a->K2_GetRootComponent();

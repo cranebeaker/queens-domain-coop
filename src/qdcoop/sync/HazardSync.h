@@ -7,5 +7,7 @@ namespace qd::sync {
 
 void HazardSyncInit();       // after EnemySyncInit
 void HazardSyncShutdown();
+// 1.6.21: a pickup actor the mod spawned for its own use (a teammate's weapon in their avatar's hand): never loot
+void HazardIgnoreActor(const void* actor);
 
 }  // namespace qd::sync
