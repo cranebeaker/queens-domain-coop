@@ -2509,6 +2509,8 @@ void PartyDebug(const std::string& args) {
     in >> cmd;
     if (cmd == "down") { int v = 1; in >> v; s.downEnabled = v != 0; }
     else if (cmd == "hold") { int v = 1; in >> v; s.forceHold = v != 0; }
+    else if (cmd == "save") { PartySaveNow(); }        // the Save now button
+    else if (cmd == "fixitems") { PartyFixItems(); }   // F5 > Fix > Fix doubled upgrades
     else if (cmd == "trade") {
         in >> sub;
         if (sub == "req") { int sl = 1; in >> sl; TradeRequest(static_cast<uint8_t>(sl)); }
