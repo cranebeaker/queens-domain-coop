@@ -1339,7 +1339,15 @@ void OnTradeMsg(const net::MsgParty& m) {
 constexpr const char* kCoinItem = "/Game/Items/Treasure/Coins/Coin.Coin";
 
 bool Shared(const SDK::UFS_ItemData_C* item, const std::string& path) {
-    return item && !item->Consumable && path != kCoinItem;
+    if (!item || item->Consumable || path == kCoinItem) return false;
+    // 1.6.18: keys and quest items are one of a kind in the world (a trident key opens one gate, an egg goes to one
+    // NPC): whoever picks one up has the only one (play test: "the whole point of those puzzles is there is only one").
+    // Still shared from that folder: what unlocks something for each player (shop unlocks, the knife belt, the
+    // scientist's weapon upgrades).
+    if (path.find("/Items/KeyItems/") != std::string::npos)
+        return path.find("/ShopProgressionKey/") != std::string::npos || path.find("/KnifeBelt/") != std::string::npos ||
+               path.find("/ScientistUpgrades/") != std::string::npos || path.find("WeaponUpgradeUnlock") != std::string::npos;
+    return true;
 }
 bool OneOfAKind(const SDK::UFS_ItemData_C* item) {
     return item->Unstackable;   // a stack (daggers) shares its amount
