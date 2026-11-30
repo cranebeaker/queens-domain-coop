@@ -14,6 +14,7 @@
 #include "SDK/FS_PlayerChar_parameters.hpp"
 #include "SDK/SaveFunctions_parameters.hpp"
 
+#include "qdcoop/sync/CoopCharacter.h"
 #include "qdcoop/core/Config.h"
 #include "qdcoop/core/Core.h"
 #include "qdcoop/core/Hooks.h"
@@ -225,6 +226,7 @@ void Run(const std::string& line) {
     else if (cmd == "summon") { int sl = 0; in >> sl; qd::sync::SummonTo(static_cast<unsigned char>(sl)); }
     else if (cmd == "voice") { std::string rest; std::getline(in, rest); if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1); qd::sync::VoiceDebug(rest); }
     else if (cmd == "page") { qd::ui::CoopPageDebugOpen(); }
+    else if (cmd == "charboot") { qd::sync::CharacterBoot(false); }   // a friend's real join: into the co-op character
     else if (cmd == "lobby") { std::string rest; std::getline(in, rest); if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1); qd::sync::LobbyDebug(rest); }
     else if (cmd == "party") { std::string rest; std::getline(in, rest); qd::sync::PartyDebug(rest); }
     else if (cmd == "difficulty") {   // difficulty normal|hard|custom [hp % dmg % per extra player]: as the host's menu
