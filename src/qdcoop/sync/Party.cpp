@@ -1670,15 +1670,9 @@ void OnItemAdded(hooks::CallInfo& ci) {
         if (coop::IsHost()) {
             auto local = coop::LocalSlot();
             if (auto c = g_claims.find(pickupKey); c != g_claims.end() && local && c->second != *local) {
-                QD_INFO(kTag, "{}: P{} already has this pickup, ours given back", path, c->second + 1);
-                const std::string taken = path;
-                const int n = p->Count;
-                gamethread::Post([taken, n] {
-                    g_giving = true;
-                    TakeItem(taken, n);
-                    g_giving = false;
-                });
-                ui::Toast(ui::Tr("party.already_taken"), ui::ToastKind::Info, 3.0f);
+                // P(c) took it a moment earlier: their share of it is skipped here (g_myPickups), so the one we hold
+                // is our copy of theirs. Nothing more is shared.
+                QD_INFO(kTag, "{}: P{} took this pickup first; ours counts as their shared copy", path, c->second + 1);
                 return;
             }
             if (local) g_claims[pickupKey] = *local;
@@ -1750,11 +1744,9 @@ void ReceiveGift(const net::MsgParty& m) {
         if (m.arg == 7) {
             ShareItem(claim.path, claim.count, m.text);
         } else {
-            QD_INFO(kTag, "{}: a teammate already has this pickup (host), ours given back", claim.path);
-            g_giving = true;
-            TakeItem(claim.path, claim.count);
-            g_giving = false;
-            ui::Toast(ui::Tr("party.already_taken"), ui::ToastKind::Info, 3.0f);
+            // a teammate took it first: their share of it is skipped here (g_myPickups), so the one we hold is our copy
+            // of theirs. Nothing more is shared.
+            QD_INFO(kTag, "{}: a teammate took this pickup first (host); ours counts as their shared copy", claim.path);
         }
         return;
     }
