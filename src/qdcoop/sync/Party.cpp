@@ -1861,7 +1861,7 @@ void HostSaveNow(uint8_t askedBy) {
 // Everything the local player carries, searchable and filtered by kind, with a way to remove items (one, or all of
 // them) when something synced wrong. A removal of a shared item also lowers the party's agreed amount of it, so the
 // join catch-up does not bring it back.
-enum class InvKind : uint8_t { Weapon, Upgrade, Key, Treasure, Consumable, Other, Count };
+enum class InvKind : uint8_t { Weapon, Gear, Upgrade, Key, Treasure, Consumable, Other, Count };
 struct InvRow { std::string path, name; int count = 0; InvKind kind = InvKind::Other; bool shared = false; };
 std::mutex g_invMu;
 std::vector<InvRow> g_invRows;     // render thread reads under g_invMu
@@ -1870,7 +1870,8 @@ std::atomic<bool> g_invWanted{false};   // the tab was drawn lately: keep the li
 
 InvKind KindOf(const SDK::UFS_ItemData_C* it, const std::string& path) {
     if (path.find("/Items/Upgrades/") != std::string::npos || path.find("/ScientistUpgrades/") != std::string::npos) return InvKind::Upgrade;
-    if (it->Weapon || it->Equippable || path.find("/Items/Weapons/") != std::string::npos) return InvKind::Weapon;
+    if (it->Weapon || path.find("/Items/Weapons/") != std::string::npos) return InvKind::Weapon;
+    if (it->Equippable || path.find("/Items/Accessories/") != std::string::npos) return InvKind::Gear;
     if (path.find("/Items/KeyItems/") != std::string::npos || it->ShowInKeyMenu) return InvKind::Key;
     if (path.find("/Items/Treasure/") != std::string::npos) return InvKind::Treasure;
     if (it->Consumable) return InvKind::Consumable;
@@ -1878,7 +1879,10 @@ InvKind KindOf(const SDK::UFS_ItemData_C* it, const std::string& path) {
 }
 
 void TickInventoryView(double now) {
-    if (!g_invWanted.exchange(false) || now - g_invReadAt < 0.5) return;
+    // while the tab is open: twice a second; otherwise every 3 s, so the list is there at once when F5 opens (alone,
+    // the game pauses while the menu is open and this does not run)
+    const bool wanted = g_invWanted.exchange(false);
+    if (now - g_invReadAt < (wanted ? 0.5 : 3.0)) return;
     g_invReadAt = now;
     std::vector<InvRow> rows;
     if (SDK::UFS_SaveSlot_C* save = LocalPlayer() ? ActiveSave() : nullptr) {
@@ -1891,8 +1895,8 @@ void TickInventoryView(double now) {
             InvRow r;
             r.path = ue::PathName(it);
             if (ue::Name(it) == "NullWeapon") continue;
-            try {
-                r.name = it->Name_0.TextData ? it->Name_0.ToString() : std::string();
+            try {   // the game's own display name (FText)
+                r.name = SDK::UKismetTextLibrary::Conv_TextToString(it->Name_0).ToString();
             } catch (...) {
             }
             if (r.name.empty()) r.name = ShortItemName(r.path);
@@ -1946,6 +1950,7 @@ void RemoveFromInventory(const std::string& path, int n) {
 const char* KindKey(InvKind k) {
     switch (k) {
         case InvKind::Weapon: return "inv.kind_weapon";
+        case InvKind::Gear: return "inv.kind_gear";
         case InvKind::Upgrade: return "inv.kind_upgrade";
         case InvKind::Key: return "inv.kind_key";
         case InvKind::Treasure: return "inv.kind_treasure";

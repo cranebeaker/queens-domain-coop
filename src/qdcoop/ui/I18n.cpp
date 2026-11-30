@@ -448,6 +448,7 @@ constexpr Entry kTable[] = {
     {"inv.search", "Search items", "搜索物品", "アイテムを検索"},
     {"inv.kind_all", "All", "全部", "すべて"},
     {"inv.kind_weapon", "Weapons", "武器", "武器"},
+    {"inv.kind_gear", "Gear", "装备", "装備"},
     {"inv.kind_upgrade", "Upgrades", "升级", "強化"},
     {"inv.kind_key", "Keys", "钥匙", "鍵"},
     {"inv.kind_treasure", "Treasure", "宝物", "宝物"},
