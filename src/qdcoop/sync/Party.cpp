@@ -226,6 +226,7 @@ State& S() {
 }
 void NoteBigMoment();   // autosave, below
 void AddChatLine(const std::string& who, const std::string& text, bool self);   // text chat, below
+void SendChat(std::string text);
 void HostSaveNow(uint8_t askedBy);
 
 bool IsFsPlayer(const SDK::UObject* o) {
@@ -2641,6 +2642,12 @@ void PartyDebug(const std::string& args) {
     if (cmd == "down") { int v = 1; in >> v; s.downEnabled = v != 0; }
     else if (cmd == "hold") { int v = 1; in >> v; s.forceHold = v != 0; }
     else if (cmd == "save") { PartySaveNow(); }        // the Save now button
+    else if (cmd == "chat") {                          // chat <text>: a chat line, as if typed
+        std::string rest;
+        std::getline(in, rest);
+        if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        SendChat(rest);
+    }
     else if (cmd == "fixitems") { PartyFixItems(); }   // F5 > Fix > Fix doubled upgrades
     else if (cmd == "trade") {
         in >> sub;
