@@ -1669,6 +1669,16 @@ void ReceiveGift(const net::MsgParty& m) {
         if (topUp && !TopUpAllowed(item)) continue;
         if (m.arg == 4) continue;   // the host: TopUpSelf below brings it up to the agreed amounts
         const int have = CountOf(it.path);
+        // 1.6.20: an upgrade above the agreed amount is a doubled pickup (two players taking it at the same moment
+        // before 1.6.19: one wind charge became two for both): the extra goes. The host's amounts are the agreement.
+        if (m.arg == 3 && !unique && it.count > 0 && have > it.count && it.path.find("/Items/Upgrades/") != std::string::npos) {
+            const int extra = have - it.count;
+            g_giving = true;
+            const bool ok = TakeItem(it.path, extra);
+            g_giving = false;
+            QD_INFO(kTag, "catch-up: {} brought down to the agreed {} (-{}){}", it.path, it.count, extra, ok ? "" : " FAILED");
+            continue;
+        }
         int count;
         if (unique) count = have > 0 || (topUp && it.count <= 0) ? 0 : 1;
         else if (topUp) count = std::max(0, std::min(it.count, 9999) - have);   // up to the other's amount
