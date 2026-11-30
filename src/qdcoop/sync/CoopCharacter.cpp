@@ -169,8 +169,10 @@ fs::path SaveDir() {
     fs::file_time_type bestTime{};
     for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
-        const std::wstring n = it->path().filename().wstring();
-        if (n.rfind(L"System", 0) != 0 || it->path().extension() != L".sav") continue;
+        // 1.6.23: the folder of the newest save of any kind. Only System saves were looked for, and a friend's folder
+        // can hold the co-op character without one (test copy: World8.sav only): the character was looked for in the
+        // wrong folder and never sent to the host, so the host never kept a copy.
+        if (it->path().extension() != L".sav") continue;
         const auto t = it->last_write_time(ec);
         if (best == root || t > bestTime) {
             best = it->path().parent_path();
