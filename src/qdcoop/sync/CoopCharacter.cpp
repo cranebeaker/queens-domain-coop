@@ -616,7 +616,11 @@ void TickPlace(SDK::AFS_PlayerChar_C* p, double now) {
             if (p->InIntroCutscene) {
                 char none = 0;
                 Call(p, "SkipIntroCutscene", none);
-                QD_INFO(kTag, "joining a running game: intro skipped");
+                static double loggedAt = -1e9;
+                if (now - loggedAt > 10.0) {   // it is called every frame until the intro is over
+                    loggedAt = now;
+                    QD_INFO(kTag, "joining a running game: intro skipped");
+                }
             }
             if (in < 2.0) return;
             {
