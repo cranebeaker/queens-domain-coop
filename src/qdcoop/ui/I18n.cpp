@@ -442,6 +442,7 @@ constexpr Entry kTable[] = {
                                "保存房主的游戏，全灭时损失很少。重要时刻：Boss奖励、升级、关键物品、武器或战利品袋。",
                                "ホストのゲームを保存し、全滅しても失うものは少なくなります。重要な時：ボス報酬、強化、キーアイテム、武器、戦利品袋。"},
     {"autosave.host_only", "The host picks this.", "由房主选择。", "ホストが選びます。"},
+    {"chat.hint", "Say something (Enter sends, Esc closes)", "说点什么（回车发送，Esc 关闭）", "メッセージ（Enterで送信、Escで閉じる）"},
     {"tab.inventory", "Inventory", "背包", "インベントリ"},
     {"inv.help", "Everything you carry. Remove items here when something synced wrong.", "你携带的所有物品。同步出错时可在此移除物品。",
                                "持っているすべてのアイテム。同期がおかしい時はここで削除できます。"},

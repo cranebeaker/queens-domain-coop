@@ -34,7 +34,9 @@
 
 #include "qdcoop/sync/Party.h"
 
+#include <Windows.h>
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -1867,6 +1869,9 @@ void OnParty(uint8_t dispatchSlot, const uint8_t* data, size_t size) {
             if (s.rest.step != RestStep::Idle) return;   // one at a time
             StartRest(m);
             return;
+        case net::PartyKind::Chat:
+            if (!m.text.empty()) AddChatLine(NameOf(m.fromSlot), m.text, false);
+            return;
         case net::PartyKind::Saved:
             if (m.arg == 1) {   // a friend pressed Save now
                 if (coop::IsHost()) HostSaveNow(m.fromSlot);
@@ -2167,6 +2172,125 @@ void DrawInventoryTab() {
         }
         ImGui::EndPopup();
     }
+}
+
+
+// ------------------------------------------------------------------ text chat (1.6.24)
+// Enter opens a line at the bottom left, Enter sends it to everyone in the party, Esc closes it. The last lines stay on
+// the screen and fade out; all of them show while the line is open.
+struct ChatLine { std::string who, text; double at = 0; bool self = false; };
+std::mutex g_chatMu;
+std::deque<ChatLine> g_chat;   // newest last
+std::atomic<bool> g_chatOpen{false};
+constexpr size_t kChatKeep = 60;
+constexpr double kChatShowSec = 12.0, kChatFadeSec = 2.0;
+
+void AddChatLine(const std::string& who, const std::string& text, bool self) {
+    std::lock_guard lk(g_chatMu);
+    g_chat.push_back({who, text, Now(), self});
+    while (g_chat.size() > kChatKeep) g_chat.pop_front();
+}
+
+void SendChat(std::string text) {   // game thread
+    if (text.empty() || !coop::InSession()) return;
+    if (text.size() > net::kMaxPartyText) text.resize(net::kMaxPartyText);
+    net::MsgParty m;
+    m.kind = net::PartyKind::Chat;
+    m.text = text;
+    Send(std::move(m));
+    auto local = coop::LocalSlot();
+    AddChatLine(local ? NameOf(*local) : std::string("You"), text, true);
+    QD_INFO(kTag, "chat sent ({} chars)", text.size());
+}
+
+bool GameHasFocus() {
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+void DrawChatHud() {   // render thread
+    static bool enterWas = false;
+    static char line[256] = "";
+    static bool focusNext = false;
+    const bool enterNow = GameHasFocus() && (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
+    const bool enterPressed = enterNow && !enterWas;
+    enterWas = enterNow;
+    const bool session = coop::InSession();
+    if (!session && g_chatOpen) {
+        g_chatOpen = false;
+        ui::SetInputCapture("chat", false);
+    }
+    if (session && !g_chatOpen && enterPressed && !ui::IsMenuOpen()) {
+        g_chatOpen = true;
+        line[0] = 0;
+        focusNext = true;
+        ui::SetInputCapture("chat", true);
+    }
+
+    std::vector<ChatLine> lines;
+    {
+        std::lock_guard lk(g_chatMu);
+        lines.assign(g_chat.begin(), g_chat.end());
+    }
+    const double now = Now();
+    ImGuiIO& io = ImGui::GetIO();
+    const bool open = g_chatOpen;
+    // the lines: bottom left, above where the input goes
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float fs = ImGui::GetFontSize();
+    float y = io.DisplaySize.y * 0.78f;
+    const float x = 18.0f;
+    int shown = 0;
+    for (auto it = lines.rbegin(); it != lines.rend() && shown < (open ? 12 : 6); ++it) {
+        const double age = now - it->at;
+        float alpha = 1.0f;
+        if (!open) {
+            if (age > kChatShowSec + kChatFadeSec) break;
+            if (age > kChatShowSec) alpha = static_cast<float>(1.0 - (age - kChatShowSec) / kChatFadeSec);
+        }
+        const std::string who = it->who + ": ";
+        const ImVec2 ws = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, who.c_str());
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, it->text.c_str());
+        y -= fs + 6.0f;
+        const auto a8 = static_cast<int>(alpha * 255.0f);
+        dl->AddRectFilled(ImVec2(x - 6, y - 2), ImVec2(x + ws.x + ts.x + 6, y + fs + 2), IM_COL32(12, 9, 15, static_cast<int>(alpha * 150.0f)), 4.0f);
+        const ImU32 nameCol = it->self ? IM_COL32(255, 215, 120, a8) : IM_COL32(127, 224, 127, a8);
+        dl->AddText(font, fs, ImVec2(x + 1, y + 1), IM_COL32(0, 0, 0, a8), who.c_str());
+        dl->AddText(font, fs, ImVec2(x, y), nameCol, who.c_str());
+        dl->AddText(font, fs, ImVec2(x + ws.x + 1, y + 1), IM_COL32(0, 0, 0, a8), it->text.c_str());
+        dl->AddText(font, fs, ImVec2(x + ws.x, y), IM_COL32(240, 234, 222, a8), it->text.c_str());
+        ++shown;
+    }
+    if (!open) return;
+    ImGui::SetNextWindowPos(ImVec2(x - 6, io.DisplaySize.y * 0.78f + 6.0f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(520.0f, io.DisplaySize.x - 24.0f), 0));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.05f, 0.09f, 0.92f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.71f, 0.35f, 1.0f));
+    if (ImGui::Begin("##chat", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        if (focusNext) {
+            ImGui::SetKeyboardFocusHere();
+            focusNext = false;
+        }
+        ImGui::SetNextItemWidth(-1);
+        const bool send = ImGui::InputTextWithHint("##chatline", ui::Tr("chat.hint"), line, sizeof line,
+                                                   ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
+        if (send || cancel) {
+            if (send && line[0]) {
+                const std::string text = line;
+                gamethread::Post([text] { SendChat(text); });
+            }
+            line[0] = 0;
+            g_chatOpen = false;
+            enterWas = true;   // the Enter that sent it does not open it again
+            ui::SetInputCapture("chat", false);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor(2);
 }
 
 // ------------------------------------------------------------------ tick + UI
@@ -2571,6 +2695,7 @@ void PartyInit() {
     s.hooks.push_back(hooks::AddPost((pc + ":UnlockInputForLoadingOrCutscene").c_str(), [](hooks::CallInfo& ci) { OnPlayerFlag(ci, &g_inputLocked, false); }));
     s.ticker = gamethread::AddTicker("party", Tick);
     ui::AddMenuTab("inventory", "tab.inventory", DrawInventoryTab, 35);
+    ui::AddHudDrawer("chat", DrawChatHud);
     ui::AddHudDrawer("trade", DrawTradeHud);
     QD_INFO(kTag, "party features ready (revive, party rest, trading)");
 }

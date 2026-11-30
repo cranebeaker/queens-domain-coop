@@ -169,6 +169,7 @@ struct MsgCall {
 enum class PartyKind : uint8_t {
     Downed = 1, Reviving, Revive, Rest,
     Saved = 5,   // 1.6.11, host -> everyone: the host's game was just saved; friends save their character now
+    Chat = 6,    // 1.6.24: a text chat line (text, at most kMaxPartyText bytes)
     TradeRequest = 10, TradeAccept, TradeDecline, TradeCancel, TradeOffer, TradeConfirm, TradeCommit, TradeDone,
     Gift = 20,   // the sender got items (picked up, from an NPC, a chest, an altar...; never bought): items = what
 };
