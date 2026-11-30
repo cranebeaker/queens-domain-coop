@@ -1127,6 +1127,9 @@ double g_stuckSince = -1, g_lockedSince = -1, g_tradeOpenSince = -1;
 // The game's pick-up pause (ItemPickupAnimationComp.StartPickupPause): it turns the player's input off and pauses
 // time, and EndPickupPause, run by the pickup itself at the end of its animation, turns them back on. A pickup that
 // is gone before that (removed by the world sync, unloaded) leaves the player unable to walk, pause or open the menu.
+constexpr double kSamePickupSec = 30.0;   // 1.6.19: two shares of one pickup this close together are one item
+std::map<std::string, double> g_myPickups;      // pickups this player took (key -> when)
+std::map<std::string, double> g_giftedPickups;  // pickups a teammate took and shared with us
 SDK::UObject* g_pickupComp = nullptr;   // the animation component of the pickup being picked up
 SDK::UObject* g_pickupOwner = nullptr;
 double g_pickupSince = -1, g_pickupGoneSince = -1;
@@ -1601,11 +1604,33 @@ void OnItemAdded(hooks::CallInfo& ci) {
         QD_INFO(kTag, "item {} x{} bought (shop open): not shared", path, p->Count);
         return;
     }
+    // 1.6.19: two players can grab one pickup in the same moment: each game gives its own player the item and shares
+    // it, and both ended up with two (play test: one wind charge became two). The share names the pickup; a player
+    // who took the same pickup keeps the one they have (ReceiveGift).
+    std::string pickupKey;
+    if (g_pickupSince > 0) pickupKey = WorldSyncPickupKey(g_pickupOwner);
+    if (!pickupKey.empty()) {
+        const double tNow = Now();
+        if (auto it = g_giftedPickups.find(pickupKey); it != g_giftedPickups.end() && tNow - it->second < kSamePickupSec) {
+            // a teammate's share of this very pickup arrived first: ours is the second copy
+            QD_INFO(kTag, "{}: a teammate took the same pickup a moment earlier, ours given back", path);
+            const std::string taken = path;
+            const int n = p->Count;
+            gamethread::Post([taken, n] {
+                g_giving = true;
+                TakeItem(taken, n);
+                g_giving = false;
+            });
+            return;
+        }
+        g_myPickups[pickupKey] = tNow;
+    }
     LedgerAdd(path);
     NoteBigMoment();
     net::MsgParty m;
     m.kind = net::PartyKind::Gift;
     m.toSlot = net::kPartyAll;
+    m.text = pickupKey;
     m.items.push_back({path, count});
     Send(m);
     QD_INFO(kTag, "shared {} x{} with the party", path, p->Count);
@@ -1617,6 +1642,16 @@ void ReceiveGift(const net::MsgParty& m) {
         return;
     }
     const bool topUp = m.arg == 3 || m.arg == 4;
+    if (!topUp && !m.text.empty()) {
+        const double tNow = Now();
+        std::erase_if(g_myPickups, [tNow](const auto& kv) { return tNow - kv.second > kSamePickupSec; });
+        std::erase_if(g_giftedPickups, [tNow](const auto& kv) { return tNow - kv.second > kSamePickupSec; });
+        if (g_myPickups.count(m.text)) {
+            QD_INFO(kTag, "{} took the same pickup as us at the same moment: one each", NameOf(m.fromSlot));
+            return;
+        }
+        g_giftedPickups[m.text] = tNow;
+    }
     int got = 0;
     const bool many = m.items.size() > 3;
     std::vector<std::string> asked;

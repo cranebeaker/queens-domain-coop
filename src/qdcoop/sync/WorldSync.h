@@ -1,6 +1,7 @@
 // Knights' Domain: shared world state: saved world objects (chests, doors, levers, lifts, secret walls, barricades,
 // pickups), story counters, visited save points, unlocked teleporters and the party checkpoint. Game thread only.
 #pragma once
+#include <string>
 
 namespace qd::sync {
 
@@ -21,5 +22,7 @@ void WorldSyncRequestFull();
 bool WorldSyncReplayedRecently(const void* obj, double seconds);
 // 1.6.11: the pickup was already picked up by someone (its GUID is in the shared "taken" list)
 bool WorldSyncPickupTaken(const void* pickup);
+// 1.6.19: the pickup's own save GUID as text (the same on every machine), "" if it has none
+std::string WorldSyncPickupKey(const void* pickup);
 
 }  // namespace qd::sync

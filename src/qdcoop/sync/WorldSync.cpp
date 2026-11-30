@@ -792,6 +792,13 @@ bool WorldSyncPickupTaken(const void* pickup) {
     return false;
 }
 
+std::string WorldSyncPickupKey(const void* pickup) {
+    if (!pickup || !ue::IsValid(static_cast<const SDK::UObject*>(pickup))) return {};
+    auto* a = static_cast<const SDK::ASavableActor_C*>(pickup);
+    if (!a->IsA(SDK::ASavableActor_C::StaticClass()) || a->GUIDs.Num() < 1) return {};
+    return GuidKey(ToGuid(a->GUIDs[0]), 'p');
+}
+
 void WorldSyncRequestFull() {
     if (!coop::InSession() || coop::IsHost()) return;
     net::MsgWorldFlags m;
