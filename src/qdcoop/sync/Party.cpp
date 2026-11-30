@@ -1152,6 +1152,15 @@ double g_stuckSince = -1, g_lockedSince = -1, g_tradeOpenSince = -1;
 constexpr double kSamePickupSec = 30.0;   // 1.6.19: two shares of one pickup this close together are one item
 std::map<std::string, double> g_myPickups;      // pickups this player took (key -> when)
 std::map<std::string, double> g_giftedPickups;  // pickups a teammate took and shared with us
+// 1.6.23: the host decides who took a pickup. A friend's pickup is claimed with the host first (Gift arg 6) and shared
+// only once the host says yes (arg 7); a pickup someone else already has is given back (arg 8). The host's own
+// pickups are checked against the same list. One pickup is one item, however close together two players grab it.
+struct PendingClaim { std::string path; int count = 0; double at = 0; };
+std::map<std::string, PendingClaim> g_pendingClaims;   // friend: claims waiting for the host's answer
+std::map<std::string, uint8_t> g_claims;               // host: pickup key -> the slot that has it
+constexpr double kClaimWaitSec = 4.0;                   // no answer this long (an older host): shared anyway
+
+void ShareItem(const std::string& path, int count, const std::string& pickupKey);
 SDK::UObject* g_pickupComp = nullptr;   // the animation component of the pickup being picked up
 SDK::UObject* g_pickupOwner = nullptr;
 double g_pickupSince = -1, g_pickupGoneSince = -1;
@@ -1646,7 +1655,38 @@ void OnItemAdded(hooks::CallInfo& ci) {
             return;
         }
         g_myPickups[pickupKey] = tNow;
+        if (coop::IsHost()) {
+            auto local = coop::LocalSlot();
+            if (auto c = g_claims.find(pickupKey); c != g_claims.end() && local && c->second != *local) {
+                QD_INFO(kTag, "{}: P{} already has this pickup, ours given back", path, c->second + 1);
+                const std::string taken = path;
+                const int n = p->Count;
+                gamethread::Post([taken, n] {
+                    g_giving = true;
+                    TakeItem(taken, n);
+                    g_giving = false;
+                });
+                ui::Toast(ui::Tr("party.already_taken"), ui::ToastKind::Info, 3.0f);
+                return;
+            }
+            if (local) g_claims[pickupKey] = *local;
+        } else {
+            g_pendingClaims[pickupKey] = {path, count, tNow};
+            net::MsgParty c;
+            c.kind = net::PartyKind::Gift;
+            c.toSlot = 0;
+            c.arg = 6;
+            c.text = pickupKey;
+            c.items.push_back({path, count});
+            Send(std::move(c));
+            QD_INFO(kTag, "{}: asked the host whether this pickup is ours", path);
+            return;
+        }
     }
+    ShareItem(path, count, pickupKey);
+}
+
+void ShareItem(const std::string& path, int count, const std::string& pickupKey) {
     LedgerAdd(path);
     NoteBigMoment();
     net::MsgParty m;
@@ -1655,12 +1695,55 @@ void OnItemAdded(hooks::CallInfo& ci) {
     m.text = pickupKey;
     m.items.push_back({path, count});
     Send(m);
-    QD_INFO(kTag, "shared {} x{} with the party", path, p->Count);
+    QD_INFO(kTag, "shared {} x{} with the party", path, count);
+}
+
+// Friend: a claim the host never answered is shared anyway (the old behaviour).
+void TickClaims(double now) {
+    for (auto it = g_pendingClaims.begin(); it != g_pendingClaims.end();) {
+        if (now - it->second.at < kClaimWaitSec) {
+            ++it;
+            continue;
+        }
+        QD_WARN(kTag, "{}: no answer from the host about this pickup, shared anyway", it->second.path);
+        ShareItem(it->second.path, it->second.count, it->first);
+        it = g_pendingClaims.erase(it);
+    }
 }
 
 void ReceiveGift(const net::MsgParty& m) {
     if (m.arg == 1) {   // a friend asks for the shared items they may have missed
         if (coop::IsHost()) SendCatchUp(m.fromSlot);
+        return;
+    }
+    if (m.arg == 6) {   // host: a friend took a pickup
+        if (!coop::IsHost() || m.text.empty()) return;
+        auto c = g_claims.find(m.text);
+        const bool theirs = c == g_claims.end() || c->second == m.fromSlot;
+        if (theirs) g_claims[m.text] = m.fromSlot;
+        net::MsgParty r;
+        r.kind = net::PartyKind::Gift;
+        r.toSlot = m.fromSlot;
+        r.arg = theirs ? 7 : 8;
+        r.text = m.text;
+        Send(std::move(r));
+        QD_INFO(kTag, "pickup claim from {}: {}", NameOf(m.fromSlot), theirs ? "theirs" : "already taken");
+        return;
+    }
+    if (m.arg == 7 || m.arg == 8) {   // friend: the host's answer to a claim
+        auto pc = g_pendingClaims.find(m.text);
+        if (pc == g_pendingClaims.end()) return;
+        const PendingClaim claim = pc->second;
+        g_pendingClaims.erase(pc);
+        if (m.arg == 7) {
+            ShareItem(claim.path, claim.count, m.text);
+        } else {
+            QD_INFO(kTag, "{}: a teammate already has this pickup (host), ours given back", claim.path);
+            g_giving = true;
+            TakeItem(claim.path, claim.count);
+            g_giving = false;
+            ui::Toast(ui::Tr("party.already_taken"), ui::ToastKind::Info, 3.0f);
+        }
         return;
     }
     if (m.arg == 5) {   // 1.6.22: a friend removed shared items in F5 > Inventory: the agreed amount goes down too
@@ -1685,6 +1768,7 @@ void ReceiveGift(const net::MsgParty& m) {
             QD_INFO(kTag, "{} took the same pickup as us at the same moment: one each", NameOf(m.fromSlot));
             return;
         }
+        if (coop::IsHost() && !g_claims.count(m.text)) g_claims[m.text] = m.fromSlot;
         g_giftedPickups[m.text] = tNow;
     }
     int got = 0;
@@ -2094,6 +2178,7 @@ void Tick(float) {
     TickCatchUp(now);
     TickAutosave(now);
     TickInventoryView(now);
+    TickClaims(now);
     ui::SetInputCapture("trade", s.trade.stage == TradeStage::Open);
 
     if (now - s.invAt > 0.5) {
