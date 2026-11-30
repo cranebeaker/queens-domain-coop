@@ -519,6 +519,19 @@ bool GameBusy(SDK::AFS_PlayerChar_C* p) {
     }
     if (p->InIntroCutscene) return true;
     if (p->CurrentCutsceneManager && ue::IsValid(reinterpret_cast<const SDK::UObject*>(p->CurrentCutsceneManager))) return true;
+    // 1.6.23: the flags follow the game's own calls, and a call that never comes (input given back another way after
+    // a join teleport, a dialogue that ends without DialogueEnded) left one set: that player could never revive anyone
+    // (play test: the friend never got the host up, the host got the friend up). The controller says what is true now.
+    if (SDK::APlayerController* pc = ue::LocalController(); pc && ue::IsValid(pc)) {
+        if (g_inputLocked && !pc->IsMoveInputIgnored() && !pc->IsLookInputIgnored()) {
+            QD_INFO(kTag, "input-locked flag was stale (the player can move and look): cleared");
+            g_inputLocked = false;
+        }
+        if ((g_uiMode || g_dialogue) && !pc->bShowMouseCursor) {
+            QD_INFO(kTag, "menu/dialogue flag was stale (no cursor on screen): cleared");
+            g_uiMode = g_dialogue = false;
+        }
+    }
     return g_uiMode || g_dialogue || g_inputLocked || ui::IsMenuOpen();
 }
 
@@ -609,6 +622,15 @@ void TickRevive(double now) {
     const SDK::FVector me = p->K2_GetActorLocation();
     float best = kReviveRangeCm;
     const bool busy = GameBusy(p);
+    static double busyLogAt = 0;
+    if (busy && now - busyLogAt > 10.0)
+        for (const auto& m : coop::Members())
+            if (m.present && !m.isLocal && s.downed[m.slot]) {
+                busyLogAt = now;
+                QD_INFO(kTag, "a teammate is down but reviving is held back: ui {} dialogue {} input locked {} menu {}", g_uiMode,
+                        g_dialogue, g_inputLocked, ui::IsMenuOpen());
+                break;
+            }
     for (const auto& m : coop::Members()) {
         if (busy) break;
         if (!m.present || m.isLocal || !s.downed[m.slot]) continue;
