@@ -2241,6 +2241,12 @@ void DrawChatHud() {   // render thread
     const double now = Now();
     ImGuiIO& io = ImGui::GetIO();
     const bool open = g_chatOpen;
+    static size_t loggedCount = 0;
+    if (lines.size() != loggedCount) {
+        loggedCount = lines.size();
+        QD_INFO(kTag, "chat: {} line(s), newest {:.1f} s old, screen {:.0f}x{:.0f}", lines.size(),
+                lines.empty() ? -1.0 : now - lines.back().at, io.DisplaySize.x, io.DisplaySize.y);
+    }
     // the lines: bottom left, above where the input goes
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
