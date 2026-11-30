@@ -1,17 +1,17 @@
 {
-  "version": "1.6.18",
+  "version": "1.6.19",
   "files": [
     {
       "path": "KnightsDomain/KnightsDomain.dll",
-      "sha256": "d2151963ac3ae0fed4a69c2a6dbb4c8c4a4c36ff68d36ab6bdc570eeb827616c",
-      "size": 2756608,
-      "github": "https://github.com/cranebeaker/queens-domain-coop/releases/download/v1.6.18/KnightsDomain.dll"
+      "sha256": "095e56277ca51645e260316da62720fce6aea13bc2bb8bd74567697f73d1d3b0",
+      "size": 2761216,
+      "github": "https://github.com/cranebeaker/queens-domain-coop/releases/download/v1.6.19/KnightsDomain.dll"
     },
     {
       "path": "xinput1_3.dll",
-      "sha256": "f9dddecff94e01a54be4bb82c22c669c519a4a75af30c271e8c636f94828d167",
+      "sha256": "f5945f96af9be7cf9e679fd40ba6f8664b180b6476700c92b0e07ad18f44aab1",
       "size": 129536,
-      "github": "https://github.com/cranebeaker/queens-domain-coop/releases/download/v1.6.18/xinput1_3.dll"
+      "github": "https://github.com/cranebeaker/queens-domain-coop/releases/download/v1.6.19/xinput1_3.dll"
     }
   ]
 }
