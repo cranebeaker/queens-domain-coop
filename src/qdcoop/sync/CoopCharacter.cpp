@@ -190,12 +190,28 @@ fs::path SaveDir() {
     return best;
 }
 
+// 1.6.23: a slot's file. The game can name a slot by its full path ("FULLPATH:../../../QueensDomain/Saved/SaveGames/
+// <id>/World8.sav", relative to the game's folder): taken as a plain name, ".sav" went on the end of that path and the
+// file was never found (the friend's character never reached the host). Empty: no name.
+fs::path SlotFile(int slot, bool suspend, int suspendIndex) {
+    const std::wstring n = SlotName(slot, suspend, suspendIndex);
+    if (n.empty()) return {};
+    constexpr std::wstring_view kFull = L"FULLPATH:";
+    if (n.rfind(kFull, 0) == 0) {
+        fs::path p(n.substr(kFull.size()));
+        std::error_code ec;
+        if (p.is_relative()) p = fs::absolute(p, ec);
+        if (p.extension() != L".sav") p += L".sav";
+        return p.lexically_normal();
+    }
+    return SaveDir() / (n + L".sav");
+}
+
 std::vector<fs::path> CoopFiles() {
     std::vector<fs::path> out;
-    const fs::path dir = SaveDir();
-    if (std::wstring n = SlotName(kCoopSlot, false, 0); !n.empty()) out.push_back(dir / (n + L".sav"));
+    if (fs::path f = SlotFile(kCoopSlot, false, 0); !f.empty()) out.push_back(f);
     for (int i = 0; i < kSuspendSlots; ++i)
-        if (std::wstring n = SlotName(kCoopSlot, true, i); !n.empty()) out.push_back(dir / (n + L".sav"));
+        if (fs::path f = SlotFile(kCoopSlot, true, i); !f.empty()) out.push_back(f);
     return out;
 }
 
@@ -382,9 +398,8 @@ void LoadCoopSlot(SDK::UTitleScreenUI_C* title) {
     if (s.togetherFresh) BackUpLocal("a new game started together: a fresh character");
     if (s.haveData && !s.data.empty()) {
         BackUpLocal("the host has a newer copy");
-        const std::wstring name = SlotName(kCoopSlot, false, 0);
-        const fs::path file = SaveDir() / (name + L".sav");
-        if (name.empty() || !WriteFileAtomic(file, s.data)) {
+        const fs::path file = SlotFile(kCoopSlot, false, 0);
+        if (file.empty() || !WriteFileAtomic(file, s.data)) {
             QD_WARN(kTag, "could not write the co-op character to {}; starting a fresh one", file.string());
         } else {
             QD_INFO(kTag, "co-op character from the host written to {} ({} bytes)", file.string(), s.data.size());
@@ -426,6 +441,13 @@ void UploadIfChanged() {
             t = ft;
         }
     }
+    static int told = 0;
+    if (newest.empty() && told < 3) {
+        ++told;
+        std::string names;
+        for (const auto& f : CoopFiles()) names += " " + f.string();
+        QD_WARN(kTag, "co-op character upload: no file found in{}", names);
+    }
     if (newest.empty() || t <= s.lastSentTime) return;
     // let the game finish writing: a file younger than 2 s waits for the next check
     if (fs::file_time_type::clock::now() - t < std::chrono::seconds(2)) return;
@@ -453,9 +475,9 @@ bool GiveHostCopy(uint8_t toSlot, uint64_t friendId, int hostSlot, uint32_t clie
         for (std::string line; std::getline(f, line);)
             if (line == id) return false;
     }
-    const std::wstring name = SlotName(hostSlot, false, 0);
+    const fs::path hostFile = SlotFile(hostSlot, false, 0);
     std::vector<uint8_t> bytes;
-    if (name.empty() || !ReadFile(SaveDir() / (name + L".sav"), bytes) || bytes.empty() || bytes.size() > net::kMaxCharacterBytes) {
+    if (hostFile.empty() || !ReadFile(hostFile, bytes) || bytes.empty() || bytes.size() > net::kMaxCharacterBytes) {
         QD_WARN(kTag, "host copy for slot {}: could not read the host's save of slot {}", toSlot, hostSlot);
         return false;
     }

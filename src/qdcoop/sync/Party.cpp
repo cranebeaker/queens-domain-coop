@@ -1149,6 +1149,17 @@ double g_stuckSince = -1, g_lockedSince = -1, g_tradeOpenSince = -1;
 // The game's pick-up pause (ItemPickupAnimationComp.StartPickupPause): it turns the player's input off and pauses
 // time, and EndPickupPause, run by the pickup itself at the end of its animation, turns them back on. A pickup that
 // is gone before that (removed by the world sync, unloaded) leaves the player unable to walk, pause or open the menu.
+// 1.6.23: the pickup the local player last interacted with (its item lands before the pick-up animation starts)
+SDK::UObject* g_interactPickup = nullptr;
+double g_interactAt = -1e9;
+void OnPickupInteractPre(hooks::CallInfo& ci) {
+    if (!ci.params) return;
+    // Interact(PlayerInteracting): only the local player's own pick-ups
+    SDK::UObject* who = *static_cast<SDK::UObject**>(ci.params);
+    if (who && who != static_cast<SDK::UObject*>(ue::LocalCharacter())) return;
+    g_interactPickup = ci.object;
+    g_interactAt = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 constexpr double kSamePickupSec = 30.0;   // 1.6.19: two shares of one pickup this close together are one item
 std::map<std::string, double> g_myPickups;      // pickups this player took (key -> when)
 std::map<std::string, double> g_giftedPickups;  // pickups a teammate took and shared with us
@@ -1640,6 +1651,7 @@ void OnItemAdded(hooks::CallInfo& ci) {
     // who took the same pickup keeps the one they have (ReceiveGift).
     std::string pickupKey;
     if (g_pickupSince > 0) pickupKey = WorldSyncPickupKey(g_pickupOwner);
+    if (pickupKey.empty() && Now() - g_interactAt < 3.0) pickupKey = WorldSyncPickupKey(g_interactPickup);
     if (!pickupKey.empty()) {
         const double tNow = Now();
         if (auto it = g_giftedPickups.find(pickupKey); it != g_giftedPickups.end() && tNow - it->second < kSamePickupSec) {
@@ -2555,6 +2567,8 @@ void PartyInit() {
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:AddItemToInventory", OnItemAdded));
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:SaveGameToDisk", OnGameSaved));
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/ItemPickupAnimationComp.ItemPickupAnimationComp_C:StartPickupPause", OnPickupPauseStart));
+    s.hooks.push_back(hooks::AddPre("/Game/Blueprints/ItemPickup_Base.ItemPickup_Base_C:Interact",
+                                    [](hooks::CallInfo& ci) { OnPickupInteractPre(ci); return false; }));
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/ItemPickupAnimationComp.ItemPickupAnimationComp_C:EndPickupPause", OnPickupPauseEnd));
     const std::string pc = kPlayerClass;
     s.hooks.push_back(hooks::AddPost((pc + ":EnterUIMode").c_str(), [](hooks::CallInfo& ci) { OnPlayerFlag(ci, &g_uiMode, true); }));
