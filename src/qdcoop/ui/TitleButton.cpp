@@ -21,12 +21,11 @@
 #include "qdcoop/core/Hooks.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
-#include "qdcoop/ui/CoopMenu.h"
+#include "qdcoop/sync/GameQueries.h"
 #include "qdcoop/ui/CoopPage.h"
 #include "qdcoop/ui/I18n.h"
-#include "qdcoop/ui/Overlay.h"
+#include "qdcoop/ui/Umg.h"
 
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -34,7 +33,6 @@ namespace qd::ui {
 namespace {
 
 constexpr const char* kTag = "titlebutton";
-constexpr const char* kTitleClass = "/Game/UI/Title/TitleScreenUI.TitleScreenUI_C";
 constexpr const char* kButtonClass = "/Game/UI/UI_Style/FS_Button.FS_Button_C";
 constexpr const char* kButtonClicked = "/Game/UI/UI_Style/FS_Button.FS_Button_C:BP_OnClicked";
 constexpr float kCheckSec = 0.5f;
@@ -52,41 +50,7 @@ State& S() {
     return s;
 }
 
-template <class P>
-bool Call(SDK::UObject* obj, const char* fn, P& params) {
-    SDK::UFunction* f = obj ? ue::FindFunction(obj, fn) : nullptr;
-    if (!f) {
-        QD_WARN(kTag, "{} not found on {}", fn, obj ? ue::ClassName(obj) : std::string("null"));
-        return false;
-    }
-    ue::CallFunction(obj, f, &params);
-    return true;
-}
-
-SDK::UObject* FindTitle() {
-    SDK::UClass* cls = ue::FindClass(kTitleClass);
-    if (!cls) return nullptr;
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (o && !o->IsDefaultObject() && o->IsA(cls) && ue::IsValid(o)) return o;
-    }
-    return nullptr;
-}
-
-// Play Game's label: the title screen binds it into the button's named slot from its own widget tree
-// ("UseButtontext_2"), so it is looked up there by name.
-SDK::UCommonTextBlock* PlayLabel(SDK::UObject* title) {
-    SDK::UClass* cls = SDK::UCommonTextBlock::StaticClass();
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (!o || o->IsDefaultObject() || !o->IsA(cls) || ue::Name(o) != "UseButtontext_2") continue;
-        for (SDK::UObject* out = o->Outer; out; out = out->Outer)
-            if (out == title) return static_cast<SDK::UCommonTextBlock*>(o);
-    }
-    return nullptr;
-}
+using umg::Call;
 
 // A text block for the button's label, styled like the label of Play Game.
 SDK::UCommonTextBlock* MakeLabel(SDK::UCommonTextBlock* model, SDK::UObject* outer) {
@@ -94,37 +58,11 @@ SDK::UCommonTextBlock* MakeLabel(SDK::UCommonTextBlock* model, SDK::UObject* out
     if (!o) return nullptr;
     auto* label = static_cast<SDK::UCommonTextBlock*>(o);
     if (model) {
-        label->Style = model->Style;   // DefaultTextStyle_C: the menu's pixel font rendering comes from the style
-        SDK::Params::CommonTextBlock_SetStyle st{};
-        st.InStyle = model->Style;
-        Call(label, "SetStyle", st);
-        label->RenderTransform = model->RenderTransform;   // the menu's labels sit 3 px lower
-        label->RenderTransformPivot = model->RenderTransformPivot;
-        label->Justification = model->Justification;
-        label->bDisplayAllCaps = model->bDisplayAllCaps;
-        // field by field: FSlateFontInfo and FSlateColor also hold engine shared pointers that must not be copied
-        SDK::FSlateFontInfo& f = label->Font;
-        const SDK::FSlateFontInfo& m = model->Font;
-        f.FontObject = m.FontObject;
-        f.FontMaterial = m.FontMaterial;
-        f.OutlineSettings.OutlineSize = m.OutlineSettings.OutlineSize;
-        f.OutlineSettings.bSeparateFillAlpha = m.OutlineSettings.bSeparateFillAlpha;
-        f.OutlineSettings.bApplyOutlineToDropShadows = m.OutlineSettings.bApplyOutlineToDropShadows;
-        f.OutlineSettings.OutlineMaterial = m.OutlineSettings.OutlineMaterial;
-        f.OutlineSettings.OutlineColor = m.OutlineSettings.OutlineColor;
-        f.TypefaceFontName = m.TypefaceFontName;
-        f.Size = m.Size;
-        f.LetterSpacing = m.LetterSpacing;
-        f.PixelateConfig = m.PixelateConfig;
-        label->ColorAndOpacity.SpecifiedColor = model->ColorAndOpacity.SpecifiedColor;
-        label->ColorAndOpacity.ColorUseRule = model->ColorAndOpacity.ColorUseRule;
-        label->ShadowOffset = model->ShadowOffset;
-        label->ShadowColorAndOpacity = model->ShadowColorAndOpacity;
+        umg::CopyTextLook(label, model);
         label->Visibility = model->Visibility;
     }
     SDK::Params::TextBlock_SetText tx{};
-    const std::string text = Tr("tab.coop");
-    tx.InText = SDK::UKismetTextLibrary::Conv_StringToText(SDK::FString(std::wstring(text.begin(), text.end()).c_str()));
+    tx.InText = umg::ToText(Tr("tab.coop"));   // UTF-8 -> UTF-16 (the zh / ja label is not ASCII)
     Call(label, "SetText", tx);
     return label;
 }
@@ -147,25 +85,13 @@ bool AddButton(SDK::UObject* titleObj) {
     auto* button = static_cast<SDK::UFS_Button_C*>(cr.ReturnValue);
     button->SpecialSounds = play->SpecialSounds;
     button->Style = play->Style;
-    SDK::UCommonTextBlock* model = PlayLabel(titleObj);
+    SDK::UCommonTextBlock* model = umg::PlayLabel(titleObj);
     if (!model) QD_WARN(kTag, "Play Game's label not found; the co-op label keeps the default text style");
     if (SDK::UCommonTextBlock* label = MakeLabel(model, button->WidgetTree ? static_cast<SDK::UObject*>(button->WidgetTree)
                                                                            : static_cast<SDK::UObject*>(button))) {
+        // centre the label like the menu's own: the named slot fills the button's width and the text centres in it
         label->Justification = SDK::ETextJustify::Center;
-        if (button->Subcontent) {
-            SDK::Params::ContentWidget_SetContent sc{};
-            sc.Content = label;
-            Call(button->Subcontent, "SetContent", sc);
-            // centre the label like the menu's own: the named slot fills the button's width and the text centres in it
-            if (SDK::UPanelSlot* ns = button->Subcontent->Slot) {
-                struct { SDK::EHorizontalAlignment a; } h{SDK::EHorizontalAlignment::HAlign_Fill};
-                if (SDK::UFunction* f = ue::FindFunction(ns, "SetHorizontalAlignment")) ue::CallFunction(ns, f, &h);
-            }
-            if (sc.ReturnValue) {
-                struct { SDK::EHorizontalAlignment a; } h{SDK::EHorizontalAlignment::HAlign_Fill};
-                if (SDK::UFunction* f = ue::FindFunction(sc.ReturnValue, "SetHorizontalAlignment")) ue::CallFunction(sc.ReturnValue, f, &h);
-            }
-        }
+        umg::SetContentFill(button->Subcontent, label);
     }
 
     // take out everything below Play Game, add ours, put them back (same padding, size and alignment)
@@ -220,15 +146,17 @@ void Tick(float dt) {
     s.checkIn -= dt;
     if (s.checkIn > 0) return;
     s.checkIn = kCheckSec;
-    SDK::UObject* title = FindTitle();
+    // Cached by GameQueries, and nullptr at once while a player character exists: no GObjects scan during play.
+    // Only returns the menu once Play Game exists (the menu is built after the intro).
+    SDK::UTitleScreenUI_C* title = sync::TitleScreen();
     if (!title) {
-        s.title = s.button = nullptr;
-        s.failedFor = false;
+        if (ue::LocalCharacter()) {   // in game: the next title screen is a new widget
+            s.title = s.button = nullptr;
+            s.failedFor = false;
+        }
         return;
     }
     if (title == s.title && ue::IsValid(s.button)) return;
-    auto* t = static_cast<SDK::UTitleScreenUI_C*>(title);
-    if (!t->LoadGameButton || !ue::IsValid(t->LoadGameButton)) return;   // the menu is built after the intro
     if (s.failedFor) return;
     if (!AddButton(title)) {
         s.failedFor = true;

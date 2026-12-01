@@ -13,7 +13,8 @@
 #include <vector>
 
 namespace SDK {
-class AActor; class USceneComponent; class USkeletalMeshComponent; class UPoseableMeshComponent;
+class AActor; class USceneComponent; class USkeletalMeshComponent; class UPoseableMeshComponent; class FName;
+struct FTransform; struct FVector;
 }
 
 namespace qd::motion {
@@ -36,10 +37,14 @@ void DebugFreeze(float t);
 void DebugForceVariant(int variant);
 SourceHideMode GetSourceHideMode();
 
+// No rotation, translation `t`, scale `s` (component offsets of the poseable and of Puppet's static meshes).
+SDK::FTransform MakeTransform(const SDK::FVector& t, const SDK::FVector& s);
+SDK::FTransform IdentityTransform();   // no rotation, no translation, scale 1
+
 class PoseDriver {
 public:
-    PoseDriver() = default;
-    ~PoseDriver() = default;               // forgets pointers only, never calls into the engine
+    PoseDriver();
+    ~PoseDriver();                         // forgets pointers only, never calls into the engine
     PoseDriver(const PoseDriver&) = delete;
     PoseDriver& operator=(const PoseDriver&) = delete;
 
@@ -109,7 +114,7 @@ private:
     float                          fadeLeft_ = 0.0f;
 
     struct Xf { float r[4]; float t[3]; float s[3]; };   // component-space bone transform
-    std::vector<std::string>       allBoneNames_;   // every bone of the mesh, skeleton order (parents first)
+    std::vector<SDK::FName>        allBoneNames_;   // every bone of the mesh, skeleton order (parents first)
     std::vector<Xf>                blendFrom_;      // source pose when BlendBase() was called
     std::vector<Xf>                blendLive_;      // scratch
     float                          blendLeft_ = 0.0f;

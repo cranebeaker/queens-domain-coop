@@ -13,9 +13,13 @@
 #include "qdcoop/core/Guard.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/sync/Coop.h"
+#include "qdcoop/sync/GameQueries.h"
 #include "qdcoop/sync/Party.h"
 #include "qdcoop/sync/Puppet.h"
+#include "qdcoop/sync/SnapBuffer.h"
+#include "qdcoop/sync/SyncMath.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
 
@@ -24,9 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cmath>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,7 +42,6 @@ constexpr const char* kTag = "playersync";
 constexpr float  kSendInterval     = 0.05f;    // 20 Hz
 constexpr double kInterpDelay      = 0.100;    // render remote players 100 ms in the past
 constexpr double kMaxExtrapolate   = 0.250;
-constexpr float  kSnapDistance     = 1000.0f;  // cm: larger jumps are not interpolated
 constexpr size_t kBufferMax        = 32;
 constexpr double kStaleSec         = 2.0;      // no snapshot for this long -> remove the puppet
 constexpr double kAttackWindow     = 0.35;     // LastAttackTime changed within this window -> actionId 1
@@ -71,27 +72,10 @@ void AddPing(uint8_t slot, const net::Vec3f& pos, double now) {
 }
 constexpr unsigned kDummyColor = 0xFFC3A7F2u;  // IM_COL32(242,167,195,255) — accent pink
 
-using Clock = std::chrono::steady_clock;
-double Now() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
-
-float NormalizeAxis(float a) {
-    a = std::fmod(a + 180.0f, 360.0f);
-    if (a < 0) a += 360.0f;
-    return a - 180.0f;
-}
-float LerpAngle(float a, float b, float t) { return NormalizeAxis(a + NormalizeAxis(b - a) * t); }
-float Dist(const net::Vec3f& a, const net::Vec3f& b) {
-    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-struct Snap {
-    double t = 0;   // local receive time
-    net::MsgPlayerState s;
-};
+using StateBuffer = SnapBuffer<net::MsgPlayerState, kBufferMax>;
 
 struct Remote {
-    std::deque<Snap>        buf;
+    StateBuffer             buf;
     bool                    hasSeq = false;
     uint16_t                lastSeq = 0;
     std::unique_ptr<Puppet> puppet;
@@ -152,7 +136,7 @@ std::atomic<uint16_t> g_dummyAction{0};
 std::atomic<float>    g_dummySpeed{0};
 std::atomic<bool>     g_dummyAttackPulse{false};
 
-// ------------------------------------------------------------------ local
+}  // namespace
 
 uint16_t AreaIdFor(SDK::UWorld* world) {
     auto& L = S().local;
@@ -163,6 +147,10 @@ uint16_t AreaIdFor(SDK::UWorld* world) {
     }
     return L.areaId;
 }
+
+namespace {
+
+// ------------------------------------------------------------------ local
 
 float QueryMaxHp(SDK::AFS_PlayerChar_C* pc) {
     auto& L = S().local;
@@ -196,7 +184,7 @@ uint16_t WeaponIdFor(const std::string& itemPath) {
 // FS_PlayerChar_C (nothing meaningful to report); "" with ok = true means empty hands.
 std::string ReadLocalWeaponPath(SDK::ACharacter* ch, bool& ok) {
     ok = false;
-    if (!ch->IsA(SDK::AFS_PlayerChar_C::StaticClass())) return {};
+    if (!IsFsPlayer(ch)) return {};
     ok = true;
     SDK::UWeaponScriptBase_C* weapon = static_cast<SDK::AFS_PlayerChar_C*>(ch)->CurrentInHandWeapon;
     if (!weapon || !ue::IsValid(weapon)) return {};
@@ -244,18 +232,8 @@ void OnEquip(uint8_t fromSlot, const uint8_t* data, size_t size) {
         QD_DEBUG(kTag, "bad Equip from slot {}", fromSlot);
         return;
     }
-    if (coop::IsHost()) {
-        // From a client (Coop gives us its verified slot). Never trust the payload slot; relay to the other clients,
-        // exactly like Coop relays NameChanged.
-        if (fromSlot == 0 || fromSlot >= net::kMaxPlayers) return;
-        e.slot = fromSlot;
-        const auto bytes = net::Encode(e);
-        for (const auto& m : coop::Members())
-            if (m.present && !m.isLocal && m.slot != fromSlot) coop::SendToSlot(m.slot, net::Channel::Reliable, bytes);
-    }
-    // Client: everything comes from the host (Coop passes fromSlot 0), the payload slot names the original sender.
-    if (e.slot >= net::kMaxPlayers) return;
-    if (auto local = coop::LocalSlot(); local && *local == e.slot) return;
+    // host: from a client, relayed to the others; client: from the host, the payload slot names the original sender
+    if (!coop::AcceptRelayed(fromSlot, e, &net::MsgEquip::slot, net::Channel::Reliable)) return;
     ApplyRemoteEquip(e.slot, e.itemPath);
 }
 
@@ -284,7 +262,7 @@ void SampleAndSend(double now, SDK::ACharacter* ch) {
 
     if (ch != L.ch) {
         L.ch = ch;
-        L.isFsChar = ch->IsA(SDK::AFS_PlayerChar_C::StaticClass());
+        L.isFsChar = IsFsPlayer(ch);
         L.primed = false;
         L.maxHpAt = -100;
         L.getMaxHp = nullptr;
@@ -378,14 +356,18 @@ void Fill(Interp& out, const net::MsgPlayerState& s) {
     out.area = s.areaId;
 }
 
-bool Interpolate(const std::deque<Snap>& buf, double t, Interp& out) {
-    if (buf.empty()) return false;
-    if (t <= buf.front().t) {
-        Fill(out, buf.front().s);
-        return true;
-    }
-    const Snap& last = buf.back();
-    if (t >= last.t) {
+// Remote players: the ends of the buffer show the reported state; after the last one the pose runs on along the
+// reported velocity for up to kMaxExtrapolate (never for the dead or teleporting).
+struct PlayerInterp {
+    using Out = Interp;
+    static constexpr float kSnapDistance = 1000.0f;   // cm: larger jumps are not interpolated
+    static const net::Vec3f& Pos(const net::MsgPlayerState& s) { return s.pos; }
+    static void Edge(Interp& out, const StateBuffer& b, bool afterLast, double t) {
+        if (!afterLast) {
+            Fill(out, b.Front().s);
+            return;
+        }
+        const auto& last = b.Back();
         Fill(out, last.s);
         if (last.s.actionId != 3 && last.s.actionId != 5) {   // never extrapolate the dead or teleporting
             const float ex = static_cast<float>(std::min(t - last.t, kMaxExtrapolate));
@@ -393,31 +375,19 @@ bool Interpolate(const std::deque<Snap>& buf, double t, Interp& out) {
             out.pos.y += last.s.vel.y * ex;
             out.pos.z += last.s.vel.z * ex;
         }
-        return true;
     }
-    for (size_t i = buf.size() - 1; i > 0; --i) {
-        const Snap& a = buf[i - 1];
-        const Snap& b = buf[i];
-        if (t < a.t) continue;
-        const double span = b.t - a.t;
-        const float alpha = span > 1e-6 ? static_cast<float>((t - a.t) / span) : 1.0f;
-        if (Dist(a.s.pos, b.s.pos) > kSnapDistance) {   // teleport: jump, don't slide across the map
-            Fill(out, alpha < 0.5f ? a.s : b.s);
-            return true;
-        }
-        Fill(out, a.s);
-        out.pos.x = a.s.pos.x + (b.s.pos.x - a.s.pos.x) * alpha;
-        out.pos.y = a.s.pos.y + (b.s.pos.y - a.s.pos.y) * alpha;
-        out.pos.z = a.s.pos.z + (b.s.pos.z - a.s.pos.z) * alpha;
-        out.vel.x = a.s.vel.x + (b.s.vel.x - a.s.vel.x) * alpha;
-        out.vel.y = a.s.vel.y + (b.s.vel.y - a.s.vel.y) * alpha;
-        out.vel.z = a.s.vel.z + (b.s.vel.z - a.s.vel.z) * alpha;
-        out.yaw = LerpAngle(a.s.yaw, b.s.yaw, alpha);
-        return true;
+    static void Jump(Interp& out, const net::MsgPlayerState& s) { Fill(out, s); }
+    static void Blend(Interp& out, const net::MsgPlayerState& a, const net::MsgPlayerState& b, float alpha, double) {
+        Fill(out, a);
+        out.pos.x = a.pos.x + (b.pos.x - a.pos.x) * alpha;
+        out.pos.y = a.pos.y + (b.pos.y - a.pos.y) * alpha;
+        out.pos.z = a.pos.z + (b.pos.z - a.pos.z) * alpha;
+        out.vel.x = a.vel.x + (b.vel.x - a.vel.x) * alpha;
+        out.vel.y = a.vel.y + (b.vel.y - a.vel.y) * alpha;
+        out.vel.z = a.vel.z + (b.vel.z - a.vel.z) * alpha;
+        out.yaw = LerpAngle(a.yaw, b.yaw, alpha);
     }
-    Fill(out, buf.front().s);
-    return true;
-}
+};
 
 void ClearRemote(uint8_t slot) {
     if (slot >= net::kMaxPlayers) return;
@@ -440,8 +410,7 @@ void OnPlayerState(uint8_t fromSlot, const uint8_t* data, size_t size) {
     if (r.hasSeq && static_cast<int16_t>(static_cast<uint16_t>(s.seq - r.lastSeq)) <= 0) return;   // old / duplicate
     r.hasSeq = true;
     r.lastSeq = s.seq;
-    r.buf.push_back({Now(), s});
-    while (r.buf.size() > kBufferMax) r.buf.pop_front();
+    r.buf.Push(util::NowSec(), s);
 }
 
 void OnPlayerEvent(uint8_t fromSlot, const uint8_t* data, size_t size) {
@@ -454,7 +423,7 @@ void OnPlayerEvent(uint8_t fromSlot, const uint8_t* data, size_t size) {
             if (r.puppet) r.puppet->TriggerAttack();
             break;
         case net::PlayerEventType::Ping:
-            AddPing(fromSlot, e.pos, Now());
+            AddPing(fromSlot, e.pos, util::NowSec());
             break;
         case net::PlayerEventType::Died:
         case net::PlayerEventType::Respawned:
@@ -502,7 +471,7 @@ void AddLabel(std::vector<ui::WorldLabel>& out, const LabelCtx& ctx, const net::
 
 void Tick(float dt) {
     auto& s = S();
-    const double now = Now();
+    const double now = util::NowSec();
 
     // World switch: the old world's actors are going away with it; forget them without touching them.
     SDK::UWorld* world = ue::World();
@@ -624,14 +593,14 @@ void Tick(float dt) {
         const coop::Member& m = members[slot];
         r.poseValid = false;
         if (!m.present || m.isLocal) {
-            if (r.puppet || !r.buf.empty() || r.hasEquip) ClearRemote(slot);
+            if (r.puppet || !r.buf.Empty() || r.hasEquip) ClearRemote(slot);
             continue;
         }
         Interp ip;
-        bool want = inGame && inSession && !r.buf.empty() && (now - r.buf.back().t) < kStaleSec;
+        bool want = inGame && inSession && !r.buf.Empty() && (now - r.buf.Back().t) < kStaleSec;
         if (want) {
             ++remotes;
-            want = Interpolate(r.buf, now - kInterpDelay, ip) && ip.area == localArea;
+            want = r.buf.Sample<PlayerInterp>(now - kInterpDelay, ip) && ip.area == localArea;
         }
         if (!want) {
             if (r.puppet) {
@@ -786,12 +755,13 @@ SDK::AActor* PuppetActor(uint8_t slot) {
     return r.puppet ? r.puppet->Actor() : nullptr;
 }
 
-// Dev tooling: make a remote puppet swing right now, without waiting for the network edge.
+#if QD_DEV
 void DebugTriggerAttack(uint8_t slot) {
     if (slot >= net::kMaxPlayers) return;
     auto& r = sync::S().remotes[slot];
     if (r.puppet) r.puppet->TriggerAttack();
 }
+#endif
 
 bool RemotePose(uint8_t slot, net::Vec3f& feet, float& yaw) {
     if (slot >= net::kMaxPlayers) return false;
@@ -799,6 +769,15 @@ bool RemotePose(uint8_t slot, net::Vec3f& feet, float& yaw) {
     if (!r.poseValid) return false;
     feet = r.poseFeet;
     yaw = r.poseYaw;
+    return true;
+}
+
+bool LatestState(uint8_t slot, net::MsgPlayerState& state, double& receivedAt) {
+    if (slot >= net::kMaxPlayers) return false;
+    const auto& r = sync::S().remotes[slot];
+    if (r.buf.Empty()) return false;
+    state = r.buf.Back().s;
+    receivedAt = r.buf.Back().t;
     return true;
 }
 

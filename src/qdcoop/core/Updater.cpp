@@ -4,7 +4,7 @@
 #include "qdcoop/core/Config.h"
 #include "qdcoop/core/Core.h"
 #include "qdcoop/core/Log.h"
-#include "qdcoop/ui/I18n.h"
+#include "qdcoop/core/Util.h"
 
 #include "nlohmann/json.hpp"
 
@@ -26,10 +26,10 @@ namespace qd::updater {
 namespace {
 
 constexpr const char* kTag = "update";
-constexpr const char* kGithubManifest = "https://raw.githubusercontent.com/cranebeaker/queens-domain-coop/main/update/manifest.json";
 // The Co-op Anything build has no mirror: updates come only from its own GitHub repo, never from the original
-// Knights' Domain channel (that would replace this build with one without the co-op world sync).
-constexpr const char* kMirrorManifest = "";
+// Knights' Domain channel (that would replace this build with one without the co-op world sync). A manifest's
+// "mirror" URLs are ignored for the same reason.
+constexpr const char* kGithubManifest = "https://raw.githubusercontent.com/cranebeaker/queens-domain-coop/main/update/manifest.json";
 constexpr size_t kMaxManifestBytes = 64 * 1024;
 constexpr size_t kMaxFileBytes = 32 * 1024 * 1024;
 
@@ -43,7 +43,7 @@ constexpr Target kTargets[] = {
 struct FileEntry {
     int         target = -1;
     std::string sha256;       // lower-case hex
-    std::string github, mirror;
+    std::string github;
 };
 struct Manifest {
     std::string version;
@@ -53,7 +53,6 @@ struct Manifest {
 std::mutex        g_mutex;
 Status            g_status;
 Manifest          g_manifest;
-bool              g_mirrorFirst = false;
 std::atomic<bool> g_started{false}, g_busy{false};
 
 void Set(State st, const std::string& err = {}) {
@@ -61,14 +60,6 @@ void Set(State st, const std::string& err = {}) {
     g_status.state = st;
     g_status.error = err;
     if (st != State::Downloading) g_status.percent = st == State::Installed ? 100 : 0;
-}
-
-std::wstring Widen(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
 }
 
 bool AllowedManifestHost(const std::wstring& host) {
@@ -94,7 +85,7 @@ struct Handle {
 bool HttpGet(const std::string& url, bool isManifest, size_t maxBytes, std::vector<uint8_t>& out, std::string& err,
              void (*progress)(int) = nullptr) {
     out.clear();
-    const std::wstring wurl = Widen(url);
+    const std::wstring wurl = util::Utf8ToWide(url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256] = {}, path[2048] = {};
@@ -196,8 +187,7 @@ bool ParseManifest(const std::vector<uint8_t>& body, Manifest& m, std::string& e
             for (char& c : e.sha256) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (e.sha256.size() != 64) { err = "bad sha256"; return false; }
             e.github = f.value("github", std::string());
-            e.mirror = f.value("mirror", std::string());
-            if (e.github.empty() && e.mirror.empty()) { err = "file without url"; return false; }
+            if (e.github.empty()) { err = "file without url"; return false; }
             m.files.push_back(std::move(e));
         }
         if (m.files.empty()) { err = "no files"; return false; }
@@ -219,36 +209,28 @@ void CleanLeftovers() {
 
 void CheckThread() {
     CleanLeftovers();
-    std::vector<std::string> urls;
+    std::string url = kGithubManifest;
 #if QD_DEV
     char over[512] = {};
-    if (GetEnvironmentVariableA("QD_UPDATE_MANIFEST", over, sizeof(over)) > 0) urls.push_back(over);
+    if (GetEnvironmentVariableA("QD_UPDATE_MANIFEST", over, sizeof(over)) > 0) url = over;
 #endif
-    if (urls.empty()) {
-        urls.push_back(g_mirrorFirst ? kMirrorManifest : kGithubManifest);
-        urls.push_back(g_mirrorFirst ? kGithubManifest : kMirrorManifest);
-    }
     std::string err;
-    for (const std::string& url : urls) {
-        if (url.empty()) continue;
-        std::vector<uint8_t> body;
-        Manifest m;
-        if (!HttpGet(url, true, kMaxManifestBytes, body, err) || !ParseManifest(body, m, err)) {
-            QD_INFO(kTag, "manifest {}: {}", url, err);
-            continue;
-        }
-        const bool newer = VersionLess(core::kModVersion, m.version);
-        QD_INFO(kTag, "latest version {} (installed {}), from {}", m.version, core::kModVersion, url);
-        {
-            std::lock_guard l(g_mutex);
-            g_manifest = std::move(m);
-            g_status.latest = g_manifest.version;
-        }
-        Set(newer ? State::Available : State::UpToDate);
+    std::vector<uint8_t> body;
+    Manifest m;
+    if (!HttpGet(url, true, kMaxManifestBytes, body, err) || !ParseManifest(body, m, err)) {
+        QD_INFO(kTag, "manifest {}: {}", url, err);
+        Set(State::Failed, "check: " + err);
         g_busy = false;
         return;
     }
-    Set(State::Failed, "check: " + err);
+    const bool newer = VersionLess(core::kModVersion, m.version);
+    QD_INFO(kTag, "latest version {} (installed {}), from {}", m.version, core::kModVersion, url);
+    {
+        std::lock_guard l(g_mutex);
+        g_manifest = std::move(m);
+        g_status.latest = g_manifest.version;
+    }
+    Set(newer ? State::Available : State::UpToDate);
     g_busy = false;
 }
 
@@ -278,25 +260,16 @@ void UpdateThread() {
             std::lock_guard l(g_mutex);
             g_status.percent = s_base + p * s_span / 100;
         };
-        std::vector<std::string> urls;
-        if (g_mirrorFirst) { urls.push_back(f.mirror); urls.push_back(f.github); }
-        else               { urls.push_back(f.github); urls.push_back(f.mirror); }
         std::vector<uint8_t> body;
-        std::string err = "no url";
+        std::string err;
         bool ok = false;
-        for (const std::string& url : urls) {
-            if (url.empty()) continue;
-            if (!HttpGet(url, false, kMaxFileBytes, body, err, progress)) {
-                QD_WARN(kTag, "download {}: {}", url, err);
-                continue;
-            }
-            if (!Sha256Hex(body.data(), body.size(), hex) || hex != f.sha256) {
-                err = "checksum mismatch";
-                QD_WARN(kTag, "download {}: checksum {} != manifest {}", url, hex, f.sha256);
-                continue;
-            }
+        if (!HttpGet(f.github, false, kMaxFileBytes, body, err, progress)) {
+            QD_WARN(kTag, "download {}: {}", f.github, err);
+        } else if (!Sha256Hex(body.data(), body.size(), hex) || hex != f.sha256) {
+            err = "checksum mismatch";
+            QD_WARN(kTag, "download {}: checksum {} != manifest {}", f.github, hex, f.sha256);
+        } else {
             ok = true;
-            break;
         }
         if (!ok) {
             for (const Pending& p : pending) std::filesystem::remove(p.fresh, ec);
@@ -364,7 +337,6 @@ bool VersionLess(const std::string& a, const std::string& b) {
 void Start() {
     if (g_started.exchange(true)) return;
     if (paths::ModDir().empty()) return;
-    g_mirrorFirst = ui::GetLang() == ui::Lang::Zh;
     g_busy = true;
     Set(State::Checking);
     std::thread(CheckThread).detach();
@@ -375,7 +347,6 @@ void CheckNow() {
     const State st = Get().state;
     if (st == State::Downloading || st == State::Installed) return;
     g_started = true;
-    g_mirrorFirst = ui::GetLang() == ui::Lang::Zh;
     g_busy = true;
     Set(State::Checking);
     std::thread(CheckThread).detach();
@@ -393,7 +364,6 @@ void BeginUpdate() {
         if (g_status.state != State::Available && g_status.state != State::Failed) return;
     }
     if (g_busy.exchange(true)) return;
-    g_mirrorFirst = ui::GetLang() == ui::Lang::Zh;
     Set(State::Downloading);
     std::thread(UpdateThread).detach();
 }

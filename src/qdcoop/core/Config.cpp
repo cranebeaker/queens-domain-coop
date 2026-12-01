@@ -16,8 +16,6 @@
 
 #include "nlohmann/json.hpp"
 
-#pragma comment(lib, "shell32.lib")
-
 namespace qd::config {
 namespace {
 constexpr char kTag[] = "config";
@@ -90,7 +88,8 @@ void FromJson(const nlohmann::json& j, Config& c, bool& missing, bool& typeError
             c.language = lang;
             c.languageFromFile = true;
         } else {
-            QD_WARN(kTag, "config.json: unknown language '{}' (use \"en\" or \"zh\"); keeping '{}'", lang, c.language);
+            QD_WARN(kTag, "config.json: unknown language '{}' (use \"en\", \"zh\" or \"ja\"); keeping '{}'", lang,
+                    c.language);
         }
     }
     auto hp = j.find("hp_scale");
@@ -266,6 +265,25 @@ Scaling CurrentScaling() {
     return PresetScaling(c.difficulty, c.hpScale, c.damageScale);
 }
 
+namespace {
+// Writes the on-disk view (g_file: the file's own values plus the key just changed) back to config.json. `what` and
+// `value` only name the change in the log.
+bool PersistFile(const char* what, const std::string& value) {
+    if (paths::ModDir().empty()) return false;
+    if (!g_fileUsable) {
+        QD_WARN(kTag, "config.json could not be parsed at start-up; {} '{}' not saved (file left untouched)", what,
+                value);
+        return false;
+    }
+    if (!WriteFileAtomic(ConfigPath(), ToJson(g_file).dump(2) + "\n")) {
+        QD_WARN(kTag, "could not write {} '{}' to config.json", what, value);
+        return false;
+    }
+    QD_INFO(kTag, "{} '{}' saved to config.json", what, value);
+    return true;
+}
+}  // namespace
+
 bool SetDifficulty(const std::string& difficulty, const HpScale& customHp, float customDamage) {
     for (Config* c : {&g_config, &g_file}) {
         c->difficulty = difficulty;
@@ -275,13 +293,7 @@ bool SetDifficulty(const std::string& difficulty, const HpScale& customHp, float
         }
         Sanitize(*c);
     }
-    if (paths::ModDir().empty() || !g_fileUsable) return false;
-    if (!WriteFileAtomic(ConfigPath(), ToJson(g_file).dump(2) + "\n")) {
-        QD_WARN(kTag, "could not write difficulty '{}' to config.json", difficulty);
-        return false;
-    }
-    QD_INFO(kTag, "difficulty '{}' saved to config.json", difficulty);
-    return true;
+    return PersistFile("difficulty", difficulty);
 }
 
 bool SetAutosave(const std::string& mode) {
@@ -289,13 +301,7 @@ bool SetAutosave(const std::string& mode) {
         c->autosave = mode;
         Sanitize(*c);
     }
-    if (paths::ModDir().empty() || !g_fileUsable) return false;
-    if (!WriteFileAtomic(ConfigPath(), ToJson(g_file).dump(2) + "\n")) {
-        QD_WARN(kTag, "could not write autosave '{}' to config.json", mode);
-        return false;
-    }
-    QD_INFO(kTag, "autosave '{}' saved to config.json", mode);
-    return true;
+    return PersistFile("autosave", mode);
 }
 
 bool SetLanguage(const std::string& lang) {
@@ -304,17 +310,7 @@ bool SetLanguage(const std::string& lang) {
     g_config.languageFromFile = true;
     g_file.language = l;
     g_file.languageFromFile = true;
-    if (paths::ModDir().empty()) return false;
-    if (!g_fileUsable) {
-        QD_WARN(kTag, "config.json could not be parsed at start-up; language '{}' not saved (file left untouched)", l);
-        return false;
-    }
-    if (!WriteFileAtomic(ConfigPath(), ToJson(g_file).dump(2) + "\n")) {
-        QD_WARN(kTag, "could not write language '{}' to config.json", l);
-        return false;
-    }
-    QD_INFO(kTag, "language '{}' saved to config.json", l);
-    return true;
+    return PersistFile("language", l);
 }
 
 }  // namespace qd::config

@@ -31,8 +31,6 @@ constexpr DWORD kReadyTimeoutMs = 120000;
 constexpr DWORD kPumpCheckTimeoutMs = 15000;
 
 std::atomic<bool>     g_started{false};
-std::atomic<bool>     g_stop{false};
-std::atomic<bool>     g_ready{false};
 std::atomic<uint32_t> g_gameThreadId{0};
 std::atomic<bool>     g_pumpConfirmed{false};
 
@@ -105,7 +103,6 @@ DWORD WINAPI InitThread(LPVOID) {
     const uint64_t t0 = util::NowMs();
     Probe last = Probe::NoObjects;
     for (;;) {
-        if (g_stop.load()) return 0;
         last = ProbeEngineRaw();
         if (last == Probe::Ready) break;
         if (util::NowMs() - t0 >= kReadyTimeoutMs) {
@@ -125,16 +122,15 @@ DWORD WINAPI InitThread(LPVOID) {
         return 0;
     }
     FlushReadyHandlers();
-    g_ready.store(true);
     QD_INFO(kTag, "core ready");
 
     // Diagnostic: confirm the game-thread pump actually runs (wrong main-thread id would silently stall everything).
     gamethread::Post([] { g_pumpConfirmed.store(true); });
     const uint64_t t1 = util::NowMs();
-    while (!g_pumpConfirmed.load() && !g_stop.load() && util::NowMs() - t1 < kPumpCheckTimeoutMs) Sleep(100);
+    while (!g_pumpConfirmed.load() && util::NowMs() - t1 < kPumpCheckTimeoutMs) Sleep(100);
     if (g_pumpConfirmed.load()) {
         QD_INFO(kTag, "game-thread pump confirmed on thread {}", g_gameThreadId.load());
-    } else if (!g_stop.load()) {
+    } else {
         QD_WARN(kTag, "game-thread pump has not run within {} s; thread {} may not be the UE game thread",
                 kPumpCheckTimeoutMs / 1000, g_gameThreadId.load());
     }
@@ -209,14 +205,6 @@ void Start(uint32_t mainThreadId) {
     CloseHandle(h);
 }
 
-void Stop() {
-    g_stop.store(true);
-    g_ready.store(false);
-    hooks::Shutdown();
-    QD_INFO(kTag, "core stopped");
-}
-
-bool IsReady() { return g_ready.load(); }
 uint32_t GameThreadId() { return g_gameThreadId.load(std::memory_order_relaxed); }
 bool IsInGameThread() { return GetCurrentThreadId() == g_gameThreadId.load(std::memory_order_relaxed); }
 

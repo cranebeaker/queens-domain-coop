@@ -26,11 +26,12 @@ std::string TrF(const char* key, const Args&... args) {
     }
 }
 
-// Game thread, after config::Load(). Applies config "language"; when config.json had no language yet (first run /
-// upgrade), picks zh for schinese/tchinese, ja for japanese, else en, as soon as Steam answers (retried every
-// 2 s for up to 90 s), and writes it to config.json.
+// Game thread, after config::Load(). Applies config "language" (the player's own choice, never overridden). Without
+// one, follows the game's own language setting (FB_GetGameCulture: zh*, ja*, else en), read every 2 s for the first
+// 90 s and again when the game's language option changes; Steam's game language when the game cannot say. A followed
+// language is not written to config.json.
 void InitI18n();
-// Game thread: switch language now and persist it to config.json ("en" / "zh" / "ja").
+// Game thread: switch language now and persist it to config.json ("en" / "zh" / "ja"); the game's is no longer followed.
 void SetLangAndSave(Lang lang);
 
 }  // namespace qd::ui

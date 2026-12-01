@@ -1,6 +1,7 @@
 // QD Coop — procedural attack motion tests. Pure math, no SDK, no engine.
 // No framework: CHECK prints each failure; exit code 0 = all passed, 1 = any failed.
 #include "qdcoop/sync/AttackMotion.h"
+#include "qdcoop/sync/SnapBuffer.h"
 
 #include <cmath>
 #include <cstdio>
@@ -311,6 +312,45 @@ void TestBones() {
 
 }  // namespace
 
+// ---- SnapBuffer (shared by player and enemy interpolation): which case a sample time falls into
+struct TV { float x = 0, y = 0, z = 0; };
+struct TState { TV pos; int tag = 0; };
+using TBuf = qd::sync::SnapBuffer<TState, 4>;
+struct TOut { char how = '?'; int tag = -1; float x = 0; bool after = false; };
+struct TPolicy {
+    using Out = TOut;
+    static constexpr float kSnapDistance = 1000.0f;
+    static const TV& Pos(const TState& s) { return s.pos; }
+    static void Edge(TOut& o, const TBuf& b, bool afterLast, double) {
+        o.how = 'E';
+        o.after = afterLast;
+        o.tag = afterLast ? b.Back().s.tag : b.Front().s.tag;
+    }
+    static void Jump(TOut& o, const TState& s) { o.how = 'J'; o.tag = s.tag; }
+    static void Blend(TOut& o, const TState& a, const TState& b, float alpha, double) {
+        o.how = 'B';
+        o.tag = a.tag;
+        o.x = a.pos.x + (b.pos.x - a.pos.x) * alpha;
+    }
+};
+
+void TestSnapBuffer() {
+    Section("snap buffer");
+    TBuf b;
+    TOut o;
+    CHECK(!b.Sample<TPolicy>(1.0, o));   // empty
+    b.Push(1.0, {{0, 0, 0}, 1});
+    b.Push(2.0, {{100, 0, 0}, 2});
+    b.Push(3.0, {{5000, 0, 0}, 3});      // 4900 cm from the one before: a jump
+    CHECK(b.Sample<TPolicy>(0.5, o) && o.how == 'E' && !o.after && o.tag == 1);
+    CHECK(b.Sample<TPolicy>(3.5, o) && o.how == 'E' && o.after && o.tag == 3);
+    CHECK(b.Sample<TPolicy>(1.25, o) && o.how == 'B' && o.tag == 1 && std::fabs(o.x - 25.0f) < 1e-3f);
+    CHECK(b.Sample<TPolicy>(2.4, o) && o.how == 'J' && o.tag == 2);   // nearer to the earlier one
+    CHECK(b.Sample<TPolicy>(2.6, o) && o.how == 'J' && o.tag == 3);
+    for (int i = 0; i < 5; ++i) b.Push(4.0 + i, {{0, 0, 0}, 10 + i});
+    CHECK(b.Size() == 4 && b.Front().s.tag == 11 && b.Back().s.tag == 14);   // oldest dropped
+}
+
 int main() {
     TestTables();
     TestSampleEnds();
@@ -322,6 +362,7 @@ int main() {
     TestQuaternions();
     TestAddScaled();
     TestBones();
+    TestSnapBuffer();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

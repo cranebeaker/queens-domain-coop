@@ -11,8 +11,12 @@
 #include "qdcoop/core/Core.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/sync/GameQueries.h"
+#include "qdcoop/sync/PlayerSync.h"
+#include "qdcoop/sync/SyncMath.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
 
@@ -23,14 +27,12 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include <chrono>
 #include <cmath>
 
 namespace qd::sync {
 namespace {
 
 constexpr const char* kTag = "summon";
-constexpr const char* kPlayerClass = "/Game/Player/FS_PlayerChar.FS_PlayerChar_C";
 
 constexpr uint8_t kHostSlot     = 0;
 constexpr float   kSideOffset   = 150.0f;   // cm beside the host
@@ -46,14 +48,10 @@ std::atomic<bool> g_busy{false};
 std::mutex g_othersMx;
 std::vector<std::pair<uint8_t, std::string>> g_others;   // the players one can teleport to (render thread reads)
 
-using Clock = std::chrono::steady_clock;
-double Now() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
-
 struct State {
     bool inited = false;
     gamethread::TickerId ticker = 0;
     SDK::UWorld* world = nullptr;
-    SDK::UClass* player = nullptr;
     double lastDeadAt = -1e9;
     bool   deathToastPending = false;
     bool   holding = false;
@@ -63,12 +61,6 @@ struct State {
 State& S() {
     static State s;
     return s;
-}
-
-bool IsFsPlayer(const SDK::UObject* o) {
-    auto& s = S();
-    if (!ue::IsValid(s.player)) s.player = ue::FindClass(kPlayerClass);
-    return o && s.player && o->IsA(s.player);
 }
 
 bool IsDeadPlayer(SDK::ACharacter* ch) {
@@ -85,11 +77,6 @@ bool IsProcessingLevels(SDK::UWorld* world) {
     p.WorldContextObject = world;
     ue::CallFunction(cdo, fn, &p);
     return p.ReturnValue;
-}
-
-float Dist(const SDK::FVector& a, const SDK::FVector& b) {
-    const float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
-    return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 void EndHold(bool success) {
@@ -168,7 +155,7 @@ void DoSummon(uint8_t target = kHostSlot) {
     // Hold still while the level manager streams the destination in, so we don't fall through unloaded floors.
     if (ch->CharacterMovement && ue::IsValid(ch->CharacterMovement)) ch->CharacterMovement->DisableMovement();
     s.holding = true;
-    s.holdStart = Now();
+    s.holdStart = util::NowSec();
     s.settleSince = -1;
     g_busy = true;
     QD_INFO(kTag, "teleported next to the host via {} -> ({:.0f}, {:.0f}, {:.0f})", how, dest.X, dest.Y, dest.Z);
@@ -177,7 +164,7 @@ void DoSummon(uint8_t target = kHostSlot) {
 
 void Tick(float) {
     auto& s = S();
-    const double now = Now();
+    const double now = util::NowSec();
     const bool inSession = coop::InSession();
     const bool client = inSession && !coop::IsHost();
     g_mode = !inSession ? 0 : client ? 2 : 1;

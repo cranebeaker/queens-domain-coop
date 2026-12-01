@@ -1,16 +1,15 @@
 // QD Coop — Steam transport over ISteamNetworkingMessages. Relayed by Steam, no port forwarding.
 //   channel 0 -> k_nSteamNetworkingSend_Reliable, channel 1 -> k_nSteamNetworkingSend_UnreliableNoDelay
 //   (our Channel value is used as the Steam channel number on both ends).
-// Session acceptance does not depend on callbacks: OpenPeer() sends a 1-byte Heartbeat, which creates the session
-// from our side (and implicitly accepts a pending request from that user). SessionRequest callbacks (1251) are only
-// queued; Poll() accepts a request once its sender has been OpenPeer()'d (Session opens every lobby member / the
-// lobby owner), and forgets it after kPendingRequestTtl.
+// Session acceptance does not depend on callbacks: OpenPeer() sends kProbeByte (a 1-byte Heartbeat), which creates
+// the session from our side (and implicitly accepts a pending request from that user). SessionRequest callbacks
+// (1251) are only queued; Poll() accepts a request once its sender has been OpenPeer()'d (Session opens every lobby
+// member / the lobby owner), and forgets it after kPendingRequestTtl.
 //
 // Threading: no thread-local assumptions. Send() may run on the Session's keepalive thread while the game thread
 // is blocked; the Session serialises every call to this object, and ISteamNetworkingMessages itself is thread-safe
 // (its service thread acks and keeps sessions alive even while nobody calls ReceiveMessagesOnChannel).
 #include "qdcoop/core/Log.h"
-#include "qdcoop/net/Protocol.h"
 #include "qdcoop/net/SteamFlat.h"
 #include "qdcoop/net/Transport.h"
 
@@ -24,8 +23,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t kMaxUnreliablePayload = 1100;
-constexpr size_t kMaxReliablePayload = 64 * 1024;
 constexpr int    kReceiveBatch = 64;
 constexpr int    kMaxBatchesPerChannel = 16;  // up to 1024 messages per channel per Poll
 constexpr auto   kPendingRequestTtl = std::chrono::seconds(30);
@@ -160,8 +157,7 @@ public:
             Accept(peer);
             pending_.erase(it);
         }
-        const uint8_t hb = static_cast<uint8_t>(MsgType::Heartbeat);
-        Send(peer, Channel::Reliable, &hb, 1);
+        Send(peer, Channel::Reliable, &kProbeByte, 1);
     }
 
     void ClosePeer(PeerId peer) override {

@@ -1,5 +1,6 @@
 // Knights' Domain: party features: down instead of dead (a teammate revives you), party rest / party save at
-// checkpoints, and trading consumables between two players. One message type (net::MsgParty), host relayed.
+// checkpoints, trading consumables between two players, shared items, F5 > Inventory and text chat. One message type
+// (net::MsgParty), host relayed. Internals: PartyInternal.h.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -8,7 +9,7 @@ namespace SDK { class UObject; }
 
 namespace qd::sync {
 
-void PartyInit();       // after coop::Init + ui::Init: message handler, hooks, ticker, the F5 "Party" tab
+void PartyInit();       // after coop::Init + ui::Init: message handler, hooks, ticker, the F5 "Inventory" tab, HUD drawers
 void PartyShutdown();
 // Host: a new game in `slot` starts a new list of shared items for it.
 void PartyHostNewGame(int slot);
@@ -16,9 +17,9 @@ void PartyHostNewGame(int slot);
 void PartyForceStandUp();
 // The player cannot move or look (a teleport or a cutscene that never ended): end it the game's own way. Thread-safe.
 void PartyUnstuck();
-void PartyRestoreItems();
-void PartySaveNow();
-void PartyFixItems();       // F5 > Fix: shared gear up, doubled upgrades down to the agreed amounts        // F5 > Co-op: save the host's game now (a friend asks the host)   // host, F5 > Fix: shared items the party agreed on that this save lost
+void PartyRestoreItems();   // host, F5 > Fix: shared gear the party agreed on that this save lost
+void PartySaveNow();        // F5 > Co-op: save the host's game now (a friend asks the host)
+void PartyFixItems();       // F5 > Fix: shared gear up, doubled upgrades down to the agreed amounts
 // True while the local player is in the game's pick-up animation of `pickup` (an ItemPickup actor): it must not be
 // destroyed then, or the game never gives the controls back.
 bool PartyPickingUp(const SDK::UObject* pickup);

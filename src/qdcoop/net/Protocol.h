@@ -6,9 +6,11 @@
 #include <string>
 #include <vector>
 
+#include "qdcoop/net/Transport.h"
+
 namespace qd::net {
 
-constexpr uint16_t kProtocolVersion = 15;   // v15: Character versions, Where/Here; v14: Voice (proximity chat); v13: Look (avatar head); v12: Character (host keeps friends' characters); v11: Party Gift (shared items); v10: Lobby (waiting room: ready up, the host's save start); v9: HpScale carries enemy damage (difficulty); v8: Party (revive, party rest, trading); v7: Call (boss / arena Blueprint calls); v6: WorldFlags in use, Hazard; v5: EnemyBlob, EnemyEvent Interacted (v4: Woke/CustomAttack, EnemyState flag bit4)
+constexpr uint16_t kProtocolVersion = 17;   // v17: EnemyBlob (46) removed; v16: key items shared again, KeyUsed, WorldFlags i<guid><item> (what a key holder holds); v15: Character versions, Where/Here; v14: Voice (proximity chat); v13: Look (avatar head); v12: Character (host keeps friends' characters); v11: Party Gift (shared items); v10: Lobby (waiting room: ready up, the host's save start); v9: HpScale carries enemy damage (difficulty); v8: Party (revive, party rest, trading); v7: Call (boss / arena Blueprint calls); v6: WorldFlags in use, Hazard; v5: EnemyBlob, EnemyEvent Interacted (v4: Woke/CustomAttack, EnemyState flag bit4)
 constexpr int      kMaxPlayers = 4;
 constexpr size_t   kMaxNameBytes = 72;    // UTF-8, 24 CJK chars
 constexpr size_t   kMaxItemPathBytes = 256;   // MsgEquip::itemPath
@@ -16,11 +18,12 @@ constexpr size_t   kMaxItemPathBytes = 256;   // MsgEquip::itemPath
 enum class MsgType : uint8_t {
     Hello = 1, Welcome, Reject, PeerJoined, PeerLeft, NameChanged,
     PlayerState = 20, PlayerEvent, Equip = 22,
-    EnemyStates = 40, EnemyEvent, DamageRequest, EnemyOwner = 45, EnemyBlob = 46, EnemyMontage = 47,
+    EnemyStates = 40, EnemyEvent, DamageRequest, EnemyOwner = 45, EnemyMontage = 47,   // 46 was EnemyBlob (until v16)
     WorldFlags = 60, InteractRequest, InteractResult, HpScale, Summon, Hazard = 65, Call = 66, Party = 67, Lobby = 68, Character = 69, Look = 70,
     Voice = 71,   // [71][voice wire bytes] (qdcoop/voice/voice_wire.h), unreliable; the host relays (sync/Voice.cpp)
     Heartbeat = 250,   // consumed by Session
 };
+static_assert(kProbeByte == static_cast<uint8_t>(MsgType::Heartbeat), "the transports' session probe is a Heartbeat");
 
 struct Vec3f { float x = 0, y = 0, z = 0; };
 
@@ -76,7 +79,8 @@ struct EnemyState {
 };
 // sent by the enemies' simulator (owner). ownerSlot = the sender; the host overwrites it with the real sender's slot
 // when relaying a client's snapshot to the other clients. Every chunk of an EncodeSplit carries the same seq + ownerSlot.
-struct MsgEnemyStates { uint16_t seq = 0; uint8_t ownerSlot = 0; std::vector<EnemyState> enemies; };   // keep encoded size <= 1100 bytes; split otherwise
+// keep the encoded size <= kMaxUnreliablePayload; split otherwise (EncodeSplit)
+struct MsgEnemyStates { uint16_t seq = 0; uint8_t ownerSlot = 0; std::vector<EnemyState> enemies; };
 // Woke: the sender's copy left trap mode (risen / boss fight started). Accepted from ANY slot: waking is sticky, every
 // receiver wakes its own copy. CustomAttack: the owner ran a BP attack function that plays its own montage and drives
 // its own hitboxes (e.g. the Grave Guardian's DoNormalAttack / DoBigAttack); arg = index into the custom-attack table.
@@ -104,18 +108,11 @@ struct MsgDamageRequest {
 // hp/maxHp/pos/yaw = the host's copy at the moment of the change (the new owner aligns to it when it has no fresher snapshot).
 struct MsgEnemyOwner { uint64_t enemyId = 0; uint8_t ownerSlot = 0; float hp = 0, maxHp = 0; Vec3f pos; float yaw = 0; };
 
-// the owner's copy of a boss / elite keeps private Blueprint state (phase counters, "horn broken", ...). The owner
-// sends those plain bool / int / float / byte variables about once a second while the enemy is between attacks; the
-// others keep the latest blob and apply it to their copy, and a new owner starts from it. layout = hash of the
-// variable names and sizes (both ends run the same game build; a mismatch is ignored). Unreliable; host relays.
 // the montage the owner's copy is playing (path of the UAnimMontage, "" = it stopped). Sent when it changes;
 // followers play the same asset, so every boss animation — attacks that bypass BP_StartAttackState, intros, phase
 // changes, roars — shows on every machine, with the montage's own notifies (hitboxes). Reliable; host relays.
 constexpr size_t kMaxMontagePathBytes = 220;
 struct MsgEnemyMontage { uint64_t enemyId = 0; uint8_t ownerSlot = 0; float rate = 1; std::string path; };
-
-constexpr size_t kMaxEnemyBlobBytes = 1000;
-struct MsgEnemyBlob { uint64_t enemyId = 0; uint8_t ownerSlot = 0; uint32_t layout = 0; std::vector<uint8_t> data; };
 
 // ---- world ----
 struct FlagValue          { std::string name; int32_t value = 0; };
@@ -171,11 +168,14 @@ enum class PartyKind : uint8_t {
     Saved = 5,   // 1.6.11, host -> everyone: the host's game was just saved; friends save their character now
     Chat = 6,    // 1.6.24: a text chat line (text, at most kMaxPartyText bytes)
     TradeRequest = 10, TradeAccept, TradeDecline, TradeCancel, TradeOffer, TradeConfirm, TradeCommit, TradeDone,
+    KeyUsed = 21,   // 1.6.25: the sender used up key items (a slot, a door, an NPC took them): items = what; everyone
+                    // gives up as many of theirs (keys are shared: everyone got one when it was picked up)
     Gift = 20,   // the sender got items (picked up, from an NPC, a chest, an altar...; never bought): items = what
 };
 constexpr uint8_t kPartyAll = 0xFF;
-constexpr size_t  kMaxPartyText = 256;
+constexpr size_t  kMaxPartyText = 256;     // Encode cuts longer text at a UTF-8 boundary
 constexpr size_t  kMaxPartyItems = 40;
+constexpr int32_t kMaxPartyItemCount = 9999;   // PartyItem::count, per entry
 struct PartyItem { std::string path; int32_t count = 0; };   // path = the FS_ItemData_C asset
 struct MsgParty {
     PartyKind kind = PartyKind::Downed;
@@ -194,6 +194,7 @@ struct MsgParty {
 // Start   host -> everyone, when the host picks a save on the main menu: saveSlot = the slot, isNew = a new game.
 //         Every machine boots into its own save of that slot (or a new game) at the same moment.
 enum class LobbyKind : uint8_t { Ready = 1, State, Start };
+constexpr uint8_t kMaxSaveSlots = 16;   // MsgLobby::saveSlot < kMaxSaveSlots
 struct MsgLobby { LobbyKind kind = LobbyKind::State; uint8_t fromSlot = 0, readyMask = 0, started = 0, saveSlot = 0, isNew = 0; };
 
 // ---- co-op characters (the host keeps every friend's character save) ----
@@ -206,6 +207,7 @@ struct MsgLobby { LobbyKind kind = LobbyKind::State; uint8_t fromSlot = 0, ready
 // host is; Here: data = the path of the host's last checkpoint (FS_LocationData), empty when unknown.
 enum class CharacterKind : uint8_t { Request = 1, None, Begin, Chunk, End, Where, Here };
 constexpr size_t kMaxCharacterBytes = 8u * 1024u * 1024u;
+constexpr size_t kMaxCharacterChunkBytes = 1024;   // MsgCharacter::data (Chunk; Here's path)
 struct MsgCharacter {
     CharacterKind kind = CharacterKind::Request; uint8_t purpose = 0; uint32_t id = 0, total = 0, offset = 0;
     std::vector<uint8_t> data;
@@ -227,13 +229,13 @@ bool PeekHelloProtocol(const uint8_t* data, size_t size, uint16_t& protocol);
     bool Decode(const uint8_t* data, size_t size, T& out);
 QD_MSG(MsgHello) QD_MSG(MsgReject) QD_MSG(MsgWelcome) QD_MSG(MsgPeerJoined) QD_MSG(MsgPeerLeft) QD_MSG(MsgNameChanged)
 QD_MSG(MsgPlayerState) QD_MSG(MsgPlayerEvent) QD_MSG(MsgEquip)
-QD_MSG(MsgEnemyStates) QD_MSG(MsgEnemyEvent) QD_MSG(MsgDamageRequest) QD_MSG(MsgEnemyOwner) QD_MSG(MsgEnemyBlob) QD_MSG(MsgEnemyMontage)
+QD_MSG(MsgEnemyStates) QD_MSG(MsgEnemyEvent) QD_MSG(MsgDamageRequest) QD_MSG(MsgEnemyOwner) QD_MSG(MsgEnemyMontage)
 QD_MSG(MsgWorldFlags) QD_MSG(MsgInteractRequest) QD_MSG(MsgInteractResult) QD_MSG(MsgHpScale) QD_MSG(MsgSummon) QD_MSG(MsgHazard) QD_MSG(MsgCall) QD_MSG(MsgParty) QD_MSG(MsgLobby) QD_MSG(MsgCharacter) QD_MSG(MsgLook)
 #undef QD_MSG
 
 // Splits a large enemy snapshot into several complete MsgEnemyStates messages, each <= maxBytes when encoded
 // (at least one enemy per message even if maxBytes is absurdly small). Every chunk carries the same m.seq, so
 // receivers must treat an equal seq as "same snapshot" (only drop strictly older ones). Empty input -> one message.
-std::vector<std::vector<uint8_t>> EncodeSplit(const MsgEnemyStates& m, size_t maxBytes = 1100);
+std::vector<std::vector<uint8_t>> EncodeSplit(const MsgEnemyStates& m, size_t maxBytes = kMaxUnreliablePayload);
 
 }  // namespace qd::net

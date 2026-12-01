@@ -1,12 +1,22 @@
 // Knights' Domain — string tables. English is the reference text; Chinese is the translation.
+// Include order: SDK headers FIRST (see GameQueries.cpp for why).
+#include "SDK/Engine_classes.hpp"
+#include "SDK/FB_Utils_classes.hpp"
+#include "SDK/FB_Utils_parameters.hpp"
+
 #include "qdcoop/ui/I18n.h"
 
 #include "qdcoop/core/Config.h"
 #include "qdcoop/core/Core.h"
+#include "qdcoop/core/Hooks.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Ownership.h"
+#include "qdcoop/core/Unreal.h"
 
 #include <atomic>
+#include <cctype>
+#include <string>
+#include <vector>
 #include <string_view>
 #include <unordered_map>
 
@@ -31,8 +41,6 @@ constexpr Entry kTable[] = {
                                "（表示できるページがまだありません）"},
     {"tab.coop",               "Co-op",                                             "联机",
                                "協力プレイ"},
-    {"tab.name",               "My Name",                                           "我的名字",
-                               "名前"},
     {"tab.summon",             "Teleport",                                          "传送",
                                "テレポート"},
     {"tab.about",              "About",                                             "关于",
@@ -94,9 +102,6 @@ constexpr Entry kTable[] = {
                                "読み込み中…"},
     {"coop.language",          "Language",                                          "语言",
                                "言語"},
-    {"coop.init_failed",       "The co-op module failed to start. See KnightsDomain.log.",
-                               "联机模块没有初始化成功，详见 KnightsDomain.log。",
-                               "協力プレイ機能を起動できませんでした。KnightsDomain.log を確認してください。"},
     {"coop.verifying",         "Checking your Steam copy of Queen's Domain…",       "正在验证 Steam 正版 Queen's Domain…",
                                "Steam 版 Queen's Domain を確認しています…"},
     {"coop.starting",          "Waiting for Steam…",                                "正在等待 Steam…",
@@ -284,7 +289,6 @@ constexpr Entry kTable[] = {
     {"page.difficulty", "Difficulty: {}", "难度：{}", "難易度：{}"},
     {"page.host_picks", "(the host picks)", "（由房主选择）", "（ホストが選びます）"},
     {"page.your_name", "Your name", "你的名字", "あなたの名前"},
-    {"page.save_name", "Save name", "保存名字", "名前を保存"},
     {"page.name_saved", "Name saved: {}", "名字已保存：{}", "名前を保存しました：{}"},
     {"page.your_look", "Your look (how the others see you)", "你的外观（其他人看到的你）", "見た目（ほかの人から見たあなた）"},
     {"page.badge_host", "HOST", "房主", "ホスト"},
@@ -328,7 +332,6 @@ constexpr Entry kTable[] = {
     {"voice.range", "Hearing range", "听觉范围", "聞こえる距離"},
     {"voice.not_in_session", "Join or host a co-op room to talk.", "加入或创建联机房间后即可语音。", "協力プレイのルームに入ると話せます。"},
     {"voice.mic_level", "Your microphone:", "你的麦克风：", "あなたのマイク："},
-    {"voice.on_air", "on air", "说话中", "送信中"},
     {"voice.no_mic", "No microphone found (check Windows sound settings)", "未找到麦克风（请检查 Windows 声音设置）", "マイクが見つかりません（Windows のサウンド設定を確認）"},
     {"voice.no_speakers", "No speakers found (check Windows sound settings)", "未找到扬声器（请检查 Windows 声音设置）", "スピーカーが見つかりません"},
     {"voice.mute", "Mute", "静音", "ミュート"},
@@ -382,22 +385,12 @@ constexpr Entry kTable[] = {
     {"char.fresh", "Starting your co-op character (the host keeps it from now on)", "开始你的联机角色（之后由房主保存）", "協力プレイ用キャラクターを開始（以後ホストが保管）"},
     {"lobby.host_started", "{} started the game", "{} 开始了游戏", "{} がゲームを始めました"},
     // ---- party: revive, party rest, trading
-    {"tab.party", "Party", "队伍",
-                               "パーティー"},
-    {"party.not_in_session", "Host or join a co-op room first.", "请先创建或加入联机房间",
-                               "先に協力プレイのルームを作成するか参加してください"},
-    {"party.help", "Out of health with a teammate nearby, you go down instead of dying: hold Interact next to a downed teammate for 3 seconds to revive them. Resting or saving at a checkpoint brings the whole party there. Trade consumables with a teammate within 7.5 m.", "有队友在附近时，生命耗尽不会死亡而是倒地：在倒地的队友身边按住交互键 3 秒即可救起。在存档点休息或存档会把全队带过去。可以与 7.5 米内的队友交易消耗品。",
-                               "近くに仲間がいれば、体力が尽きても死なずにダウンします。ダウンした仲間のそばでインタラクトを3秒押し続けると蘇生できます。チェックポイントで休息やセーブをするとパーティー全員がそこへ集まります。7.5m以内の仲間と消耗品を交換できます。"},
     {"party.gift", "Shared item: {} (from {})", "共享物品：{}（来自 {}）",
                                "共有アイテム：{}（{} から）"},
+    {"party.key_used", "{} used by {}: yours too", "{} 已被 {} 使用：你的也一并用掉了",
+                               "{} を {} が使いました：あなたの分も使われました"},
     {"party.gift_many", "Got {} items found in this world before you joined", "获得了你加入前在这个世界找到的 {} 件物品",
                                "参加前にこの世界で見つかったアイテムを {} 個受け取りました"},
-    {"party.mates", "Teammates", "队友",
-                               "仲間"},
-    {"party.no_mates", "No teammates in the room yet.", "房间里还没有队友",
-                               "ルームにまだ仲間がいません"},
-    {"party.state_down", "(down)", "（倒地）",
-                               "（ダウン）"},
     {"party.down", "You are down. A teammate can revive you by holding Interact next to you.", "你倒地了。队友在你身边按住交互键即可救起你",
                                "ダウンしました。仲間がそばでインタラクトを押し続けると蘇生できます"},
     {"party.mate_down", "{} is down: hold Interact next to them to revive", "{} 倒地了：在其身边按住交互键救起",
@@ -408,17 +401,7 @@ constexpr Entry kTable[] = {
                                "{} に蘇生されました"},
     {"party.you_revived", "You revived {}", "你救起了 {}",
                                "{} を蘇生しました"},
-    {"party.label_trade", "  [hold Interact: trade]", "  [按住交互键：交易]",
-                               "  [インタラクト長押し：交換]"},
-    {"party.label_trade_accept", "  [hold Interact: accept trade]", "  [按住交互键：接受交易]",
-                               "  [インタラクト長押し：交換を受ける]"},
-    {"party.label_trading", "  [trade {}%]", "  [交易 {}%]",
-                               "  [交換 {}%]"},
     {"trade.title", "Trade with {}", "与 {} 交易", "{} と交換"},
-    {"trade.hud_incoming", "{} wants to trade: hold Interact next to them to accept", "{} 想和你交易：在其身边按住交互键接受",
-                               "{} が交換したがっています：そばでインタラクトを長押しして受ける"},
-    {"trade.hud_waiting", "Waiting for {} to accept the trade", "等待 {} 接受交易",
-                               "{} が交換を受けるのを待っています"},
     {"trade.esc_hint", "Esc: cancel the trade", "Esc：取消交易", "Esc：交換をやめる"},
     {"party.hud_hold_revive", "Hold Interact: revive {}", "按住交互键：救起 {}", "インタラクト長押し：{} を蘇生"},
     {"party.hud_reviving", "Reviving {}", "正在救起 {}", "{} を蘇生中"},
@@ -490,10 +473,6 @@ constexpr Entry kTable[] = {
     {"trade.tile_help", "Click an item to offer one more, right click to take one back; hold Shift for ten.", "左键多给一个，右键收回一个；按住 Shift 一次十个。", "クリックで1つ追加、右クリックで1つ戻す。Shiftで10個ずつ。"},
     {"party.label_down", "  [down]", "  [倒地]",
                                "  [ダウン]"},
-    {"party.label_hold", "  [hold Interact to revive]", "  [按住交互键救起]",
-                               "  [インタラクト長押しで蘇生]"},
-    {"party.label_reviving", "  [reviving {}%]", "  [救援中 {}%]",
-                               "  [蘇生中 {}%]"},
     {"party.rest_sent", "The party rests with you", "全队和你一起休息",
                                "パーティー全員で休息します"},
     {"party.save_sent", "The party saves with you", "全队和你一起存档",
@@ -512,10 +491,6 @@ constexpr Entry kTable[] = {
                                "{} が休息したとき、あなたは取り込み中でした（ムービーかメニュー）"},
     {"party.rest_missed_far", "{} rested at a checkpoint you could not be taken to", "{} 休息的存档点无法传送过去",
                                "{} が休息したチェックポイントへ移動できませんでした"},
-    {"trade.button", "Trade", "交易",
-                               "交換"},
-    {"trade.come_closer", "(come within 7.5 m)", "（需在 7.5 米内）",
-                               "（7.5m以内に近づいてください）"},
     {"trade.not_down", "Nobody can trade while down", "倒地时无法交易",
                                "ダウン中は交換できません"},
     {"trade.too_far", "Stand within 7.5 m of your teammate to trade", "需要在队友 7.5 米内才能交易",
@@ -536,8 +511,6 @@ constexpr Entry kTable[] = {
                                "断る"},
     {"trade.cancel", "Cancel trade", "取消交易",
                                "交換をやめる"},
-    {"trade.with", "Trading with {}", "正在与 {} 交易",
-                               "{} と交換中"},
     {"trade.your_offer", "Your offer", "你的出价",
                                "あなたが出すもの"},
     {"trade.their_offer", "{} offers", "{} 的出价",
@@ -578,16 +551,8 @@ constexpr Entry kTable[] = {
     {"fix.auto_unstuck", "You were stuck in a teleport: freed", "你卡在传送中：已解除", "テレポートで止まっていたので解除しました"},
     {"fix.unstuck", "Unstuck (cannot move or look around)", "解除卡住（不能移动或转视角）", "動けない・見回せない時に解除"},
     {"page.f5_hint", "In game, F5 opens teleport, voice chat settings and fixes", "游戏中按 F5：传送、语音设置和修复", "ゲーム中は F5 でテレポート、ボイス設定、修正"},
-    {"summon.desc",            "Teleport next to the host (1.5 m to their right). You can move again once the destination has loaded.",
-                               "传送到房主身边（在房主右侧 1.5 米）。传送后会等目的地区域加载完再恢复移动。",
-                               "ホストの右 1.5 m にテレポートします。移動先の読み込みが終わると動けるようになります。"},
-    {"summon.button",          "Teleport to the host",                              "传送到房主身边",
-                               "ホストのところへテレポート"},
     {"summon.busy",            "Teleporting…",                                      "正在传送…",
                                "テレポート中…"},
-    {"summon.you_host",        "You are the host. Players who joined you can teleport to you here.",
-                               "你是房主。客机可以在这里传送到你身边。",
-                               "あなたはホストです。参加したプレイヤーはここからあなたのところへテレポートできます。"},
     {"summon.solo",            "After joining someone's room you can teleport to the host here.",
                                "加入别人的房间后，可以在这里传送到房主身边。",
                                "ほかの人のルームに参加すると、ここからホストのところへテレポートできます。"},
@@ -633,28 +598,62 @@ std::atomic<Lang> g_lang{Lang::En};
 
 const char* LangCode(Lang l) { return l == Lang::Zh ? "zh" : l == Lang::Ja ? "ja" : "en"; }
 
-// First-run detection (game thread ticker).
+// Following the game's language (game thread). Until the player picks one in the mod (config.json "language"), the
+// mod speaks the language the game is set to (FB_GetGameCulture), read for a while after start (the title screen sets
+// the game's culture from its own settings) and again whenever the game's language option changes; Steam's game
+// language when the game cannot say.
 gamethread::TickerId g_detectTicker = 0;
 float                g_detectTimer = 0;
 float                g_detectElapsed = 0;
+bool                 g_explicit = false;   // the player chose the mod's language (config.json): never overridden
+std::vector<hooks::HookId> g_hooks;
+
+Lang LangOfCulture(std::string c) {
+    for (char& ch : c) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (c.starts_with("zh")) return Lang::Zh;
+    if (c.starts_with("ja")) return Lang::Ja;
+    return Lang::En;
+}
+
+// FB_LocUtils_Funcs::FB_GetGameCulture ("en", "zh-Hans", "ja", ...); "" when the game cannot say yet.
+std::string GameCulture() {
+    SDK::UObject* cdo = SDK::UFB_LocUtils_Funcs::GetDefaultObj();
+    SDK::UFunction* fn = cdo ? ue::FindFunction(cdo, "FB_GetGameCulture") : nullptr;
+    if (!fn) return {};
+    SDK::Params::FB_LocUtils_Funcs_FB_GetGameCulture q{};
+    ue::CallFunction(cdo, fn, &q);
+    return q.ReturnValue.IsValid() ? q.ReturnValue.ToString() : std::string();
+}
+
+// The game's language, applied (not saved: the mod keeps following the game). False when the game cannot say.
+bool FollowGame() {
+    if (g_explicit) return true;
+    const std::string culture = GameCulture();
+    if (culture.empty()) return false;
+    const Lang l = LangOfCulture(culture);
+    if (l != GetLang()) {
+        QD_INFO(kTag, "game language '{}' -> UI language {}", culture, LangCode(l));
+        SetLang(l);
+    }
+    return true;
+}
 
 void DetectTick(float dt) {
     g_detectTimer -= dt;
     g_detectElapsed += dt;
     if (g_detectTimer > 0) return;
     g_detectTimer = 2.0f;
-    const std::string steamLang = core::SteamGameLanguage();
-    if (!steamLang.empty()) {
-        const Lang l = (steamLang == "schinese" || steamLang == "tchinese") ? Lang::Zh
-                     : steamLang == "japanese"                                ? Lang::Ja
-                                                                              : Lang::En;
-        QD_INFO(kTag, "first run: Steam game language '{}' -> UI language {}", steamLang, LangCode(l));
-        SetLangAndSave(l);
-    } else if (g_detectElapsed < 90.0f) {
-        return;   // Steam not up yet
-    } else {
-        QD_INFO(kTag, "first run: Steam game language unavailable after 90 s; keeping {}", LangCode(GetLang()));
+    if (!FollowGame()) {
+        const std::string steamLang = core::SteamGameLanguage();
+        if (!steamLang.empty()) {
+            const Lang l = (steamLang == "schinese" || steamLang == "tchinese") ? Lang::Zh
+                         : steamLang == "japanese"                                ? Lang::Ja
+                                                                                  : Lang::En;
+            if (l != GetLang()) QD_INFO(kTag, "Steam game language '{}' -> UI language {}", steamLang, LangCode(l));
+            SetLang(l);
+        }
     }
+    if (g_detectElapsed < 90.0f && !g_explicit) return;
     gamethread::RemoveTicker(g_detectTicker);
     g_detectTicker = 0;
 }
@@ -680,19 +679,29 @@ Lang GetLang() { return g_lang.load(std::memory_order_relaxed); }
 void InitI18n() {
     const auto& cfg = config::Get();
     SetLang(cfg.language == "zh" ? Lang::Zh : cfg.language == "ja" ? Lang::Ja : Lang::En);
+    g_explicit = cfg.languageFromFile;
     QD_INFO(kTag, "UI language {} ({})", LangCode(GetLang()),
-            cfg.languageFromFile ? "from config.json" : "default; detecting from Steam");
-    if (!cfg.languageFromFile && g_detectTicker == 0) {
+            cfg.languageFromFile ? "from config.json" : "following the game's language");
+    if (g_explicit) return;
+    if (g_detectTicker == 0) {
         g_detectTimer = 0;
         g_detectElapsed = 0;
         g_detectTicker = gamethread::AddTicker("i18n-detect", [](float dt) { DetectTick(dt); });
     }
+    // the game's language option sets the culture as it changes (Increment / Decrement) and saves it (SaveProperty)
+    if (g_hooks.empty())
+        for (const char* fn : {"Increment", "Decrement", "SaveProperty"})
+            g_hooks.push_back(hooks::AddPost(
+                (std::string("/Game/UI/Menus/OptionsMenu/OptionsMenu_LanguageSelector.OptionsMenu_LanguageSelector_C:") + fn).c_str(),
+                [](hooks::CallInfo&) { FollowGame(); }));
 }
 
 void SetLangAndSave(Lang lang) {
     SetLang(lang);
     config::SetLanguage(LangCode(lang));
-    // A manual choice also ends the first-run detection.
+    g_explicit = true;   // the player's own choice: the game's language is no longer followed
+    for (auto id : g_hooks) hooks::Remove(id);
+    g_hooks.clear();
     if (g_detectTicker) {
         gamethread::RemoveTicker(g_detectTicker);
         g_detectTicker = 0;

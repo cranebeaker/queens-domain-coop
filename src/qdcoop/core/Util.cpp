@@ -3,7 +3,8 @@
 #include <Windows.h>
 #include <shellapi.h>
 
-#pragma comment(lib, "shell32.lib")
+#include <chrono>
+#include <utility>
 
 namespace qd::util {
 
@@ -26,6 +27,19 @@ std::wstring Utf8ToWide(std::string_view s) {
 }
 
 uint64_t NowMs() { return GetTickCount64(); }
+
+double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+void MainImageRange(uintptr_t& lo, uintptr_t& hi) {
+    static const auto range = [] {
+        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        return std::pair<uintptr_t, uintptr_t>(base, base + nt->OptionalHeader.SizeOfImage);
+    }();
+    lo = range.first;
+    hi = range.second;
+}
 
 bool CommandLineHasFlag(std::wstring_view flag) {
     int argc = 0;

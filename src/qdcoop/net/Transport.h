@@ -12,6 +12,14 @@ namespace qd::net {
 using PeerId = uint64_t;
 constexpr PeerId kInvalidPeer = 0;
 
+// Largest payload Send() takes per channel. Unreliable stays under a typical path MTU (no IP fragmentation); the
+// reliable limit is what both transports can queue as one message.
+constexpr size_t kMaxUnreliablePayload = 1100;
+constexpr size_t kMaxReliablePayload = 64 * 1024;
+// One byte both transports send to open a session with a peer (Steam: so the session auto-accepts). It equals
+// MsgType::Heartbeat (250), which Session consumes, so it never reaches the game code.
+constexpr uint8_t kProbeByte = 250;
+
 enum class Channel : uint8_t {
     Reliable   = 0,  // ordered + reliable
     Unreliable = 1,  // latest-wins state snapshots
@@ -30,7 +38,7 @@ public:
     virtual bool   Init() = 0;
     virtual void   Shutdown() = 0;
     // Thread: game thread only. Returns false if the payload was rejected (too big, peer closed, not initialized).
-    // Max payload: 1100 bytes on Unreliable, 64 KiB on Reliable.
+    // Max payload: kMaxUnreliablePayload on Unreliable, kMaxReliablePayload on Reliable.
     virtual bool   Send(PeerId to, Channel ch, const void* data, size_t size) = 0;
     // Thread: game thread. Appends every received packet since the last call.
     virtual void   Poll(std::vector<Packet>& out) = 0;

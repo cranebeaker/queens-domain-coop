@@ -1,13 +1,12 @@
 // Knights' Domain — update check and in-place update.
 //
-// Start() asks a small JSON manifest for the latest version on a background thread. Players whose UI language is
-// Chinese ask the kd.mangolotis.com mirror first and GitHub second; everyone else GitHub first and the mirror second.
+// Start() asks a small JSON manifest on GitHub for the latest version on a background thread (there is no mirror).
 // When a newer version exists the F5 menu offers it; BeginUpdate() downloads the two mod DLLs, checks each file's
 // SHA-256 against the manifest, and swaps them in (the running DLLs are renamed to *.old — Windows allows renaming a
 // loaded DLL — and the new ones take effect on the next launch). Nothing is downloaded or changed without the click.
 //
-// Only HTTPS, only the two known hosts for the manifest, only the two known file names are ever written, and only
-// inside the game's Binaries\Win64 folder.
+// Only HTTPS, only GitHub hosts for the manifest and the files, only the two known file names are ever written, and
+// only inside the game's Binaries\Win64 folder.
 #pragma once
 #include <string>
 

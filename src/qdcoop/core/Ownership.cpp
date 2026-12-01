@@ -11,9 +11,6 @@
 #include <wintrust.h>
 #include <softpub.h>
 
-#pragma comment(lib, "wintrust.lib")
-#pragma comment(lib, "crypt32.lib")
-
 #include <atomic>
 #include <format>
 #include <mutex>

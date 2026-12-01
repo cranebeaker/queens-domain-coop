@@ -27,18 +27,20 @@
 #include "qdcoop/net/Protocol.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/CoopCharacter.h"
+#include "qdcoop/sync/GameQueries.h"
 #include "qdcoop/sync/Party.h"
 #include "qdcoop/sync/WorldSync.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
 
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace qd::sync {
 namespace {
 
 constexpr const char* kTag = "lobby";
-constexpr const char* kTitleClass = "/Game/UI/Title/TitleScreenUI.TitleScreenUI_C";
 constexpr const char* kFnLoadSlot = "/Game/UI/Title/TitleScreenUI.TitleScreenUI_C:Load Slot";
 constexpr const char* kFnSlotSelected = "/Game/UI/Title/TitleScreenUI.TitleScreenUI_C:SaveSlotSelected";
 constexpr const char* kFnNewGame = "/Game/UI/Title/TitleScreenUI.TitleScreenUI_C:NewGameOnNewSlotConfirmed";
@@ -49,6 +51,7 @@ constexpr int kSlotCount = 5;   // SaveSlotWidget_0..4 on the title screen
 struct State {
     bool inited = false;
     gamethread::TickerId ticker = 0;
+    std::vector<hooks::HookId> hookIds;
     float checkIn = 0;
 
     bool onTitle = false, prevOnTitle = false;
@@ -58,7 +61,6 @@ struct State {
     bool toldWaiting = false;
     bool toldAllReady = false;
     bool gated = false;          // the buttons are disabled by us
-    SDK::UObject* gatedTitle = nullptr;
 
     bool pending = false;        // a Start arrived: follow it as soon as the menu is up
     uint8_t pendingSlot = 0;
@@ -77,38 +79,6 @@ struct State {
 State& S() {
     static State s;
     return s;
-}
-
-template <class P>
-bool Call(SDK::UObject* obj, const char* fn, P& params) {
-    SDK::UFunction* f = obj ? ue::FindFunction(obj, fn) : nullptr;
-    if (!f) {
-        QD_WARN(kTag, "{} not found on {}", fn, obj ? ue::ClassName(obj) : std::string("null"));
-        return false;
-    }
-    ue::CallFunction(obj, f, &params);
-    return true;
-}
-
-SDK::UTitleScreenUI_C* FindTitle() {
-    SDK::UClass* cls = ue::FindClass(kTitleClass);
-    if (!cls) return nullptr;
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (o && !o->IsDefaultObject() && o->IsA(cls) && ue::IsValid(o)) {
-            auto* t = static_cast<SDK::UTitleScreenUI_C*>(o);
-            // the menu is built after the intro: until Play Game exists there is nothing to hold
-            if (t->LoadGameButton && ue::IsValid(t->LoadGameButton)) return t;
-        }
-    }
-    return nullptr;
-}
-
-std::string NameOf(uint8_t slot) {
-    for (const auto& m : coop::Members())
-        if (m.present && m.slot == slot) return m.name;
-    return ui::Tr("name.default") + std::to_string(slot + 1);
 }
 
 bool AllClientsReady() {
@@ -172,15 +142,15 @@ void StartHere(SDK::UTitleScreenUI_C* t, int slot, bool isNew) {
         p.Slot_0 = target;
         p.Backup = false;
         p.BackupSlot = 0;
-        Call(t, "Load Slot", p);
+        ue::Call(t, "Load Slot", p);
     } else {
         SDK::Params::TitleScreenUI_C_SaveSlotSelected p{};
         p.Index_0 = target;
         p.Backup = false;
         p.BackupSlot = 0;
-        Call(t, "SaveSlotSelected", p);
+        ue::Call(t, "SaveSlotSelected", p);
         char none = 0;
-        Call(t, "NewGameOnNewSlotConfirmed", none);
+        ue::Call(t, "NewGameOnNewSlotConfirmed", none);
     }
     s.doingStart = false;
     s.started = true;
@@ -201,7 +171,7 @@ void OnLobby(uint8_t dispatchSlot, const uint8_t* data, size_t size) {
         const uint8_t before = s.readyMask;
         s.readyMask = (m.readyMask & 1) ? static_cast<uint8_t>(s.readyMask | bit) : static_cast<uint8_t>(s.readyMask & ~bit);
         if (s.readyMask != before) {
-            QD_INFO(kTag, "{} is {}", NameOf(dispatchSlot), (m.readyMask & 1) ? "ready" : "not ready");
+            QD_INFO(kTag, "{} is {}", coop::MemberName(dispatchSlot), (m.readyMask & 1) ? "ready" : "not ready");
             SendState();
         }
         return;
@@ -217,7 +187,7 @@ void OnLobby(uint8_t dispatchSlot, const uint8_t* data, size_t size) {
         s.pendingSlot = m.saveSlot;
         s.pendingNew = m.isNew != 0;
         s.pendingAge = 0;
-        ui::Toast(ui::TrF("lobby.host_started", NameOf(0)), ui::ToastKind::Success, 5.0f);
+        ui::Toast(ui::TrF("lobby.host_started", coop::MemberName(0)), ui::ToastKind::Success, 5.0f);
     }
 }
 
@@ -279,7 +249,8 @@ void Tick(float dt) {
     if (s.checkIn > 0) return;
     s.checkIn = kCheckSec;
 
-    SDK::UTitleScreenUI_C* title = FindTitle();
+    // the main menu (Play Game built); cached, and never looked for while a player character exists
+    SDK::UTitleScreenUI_C* title = TitleScreen();
     s.onTitle = title != nullptr;
     const bool session = coop::InSession();
     const bool host = coop::IsHost();
@@ -313,7 +284,7 @@ void Tick(float dt) {
     // joining a host who is already playing: straight into the co-op character, next to the host
     if (!host && session && title && s.started && !s.pending && !CharacterBooting() && !s.joinedRunning) {
         s.joinedRunning = true;
-        ui::Toast(ui::TrF("lobby.joining_running", NameOf(0)), ui::ToastKind::Info, 5.0f);
+        ui::Toast(ui::TrF("lobby.joining_running", coop::MemberName(0)), ui::ToastKind::Info, 5.0f);
         CharacterBoot(false);
     }
     if (!session || !title) s.joinedRunning = false;
@@ -327,10 +298,8 @@ void Tick(float dt) {
     if (title && (hold || s.gated)) {
         SetButtons(title, !hold);
         s.gated = hold;
-        s.gatedTitle = title;
     } else if (!title) {
         s.gated = false;
-        s.gatedTitle = nullptr;
     }
     if (waiting && !s.toldWaiting) {
         s.toldWaiting = true;
@@ -365,12 +334,12 @@ void LobbySetReady(bool ready) {
 
 void LobbyHostPlayNow() {
     gamethread::Post([] {
-        SDK::UTitleScreenUI_C* t = FindTitle();
+        SDK::UTitleScreenUI_C* t = TitleScreen();
         if (!t || (coop::InSession() && (!coop::IsHost() || !AllClientsReady()))) return;
         SetButtons(t, true);
         // the game's own handler of Play Game: opens the save menu
         struct { SDK::UObject* button; } p{t->LoadGameButton};
-        Call(t, "BndEvt__TitleScreenUI_LoadGameButton_K2Node_ComponentBoundEvent_0_CommonButtonBaseClicked__DelegateSignature", p);
+        ue::Call(t, "BndEvt__TitleScreenUI_LoadGameButton_K2Node_ComponentBoundEvent_0_CommonButtonBaseClicked__DelegateSignature", p);
     });
 }
 
@@ -380,44 +349,49 @@ void LobbyInit() {
     s.inited = true;
     coop::On(net::MsgType::Lobby, OnLobby);
     coop::AddMemberListener(OnMember);
+    auto& ids = s.hookIds;
     // Before the game handles the pick: was the slot empty? (Picking an empty slot is a new game.)
-    hooks::AddPre(kFnSlotSelected, [](hooks::CallInfo& ci) {
+    ids.push_back(hooks::AddPre(kFnSlotSelected, [](hooks::CallInfo& ci) {
         auto& st = S();
         if (st.doingStart || !ci.params) return false;
         st.lastSelected = static_cast<SDK::Params::TitleScreenUI_C_SaveSlotSelected*>(ci.params)->Index_0;
         st.lastSelectedEmpty = ci.object && !SlotHasSave(static_cast<SDK::UTitleScreenUI_C*>(ci.object), st.lastSelected);
         return false;
-    });
+    }));
     // A new game loads its fresh slot through "Load Slot" from inside NewGameOnNewSlotConfirmed, so that load must be
     // told to everyone as a new game, not as "load your save of this slot".
-    hooks::AddPre(kFnNewGame, [](hooks::CallInfo&) {
+    ids.push_back(hooks::AddPre(kFnNewGame, [](hooks::CallInfo&) {
         auto& st = S();
         if (!st.doingStart) st.newGameRunning = true;
         return false;
-    });
-    hooks::AddPost(kFnLoadSlot, [](hooks::CallInfo& ci) {
+    }));
+    ids.push_back(hooks::AddPost(kFnLoadSlot, [](hooks::CallInfo& ci) {
         auto& st = S();
         if (st.doingStart || !ci.params) return;
         const int slot = static_cast<SDK::Params::TitleScreenUI_C_Load_Slot*>(ci.params)->Slot_0;
         const bool isNew = st.newGameRunning || (slot == st.lastSelected && st.lastSelectedEmpty);
         HostStarts(slot, isNew);
-    });
-    hooks::AddPost(kFnNewGame, [](hooks::CallInfo&) {
+    }));
+    ids.push_back(hooks::AddPost(kFnNewGame, [](hooks::CallInfo&) {
         auto& st = S();
         st.newGameRunning = false;
         if (st.doingStart) return;
         HostStarts(st.lastSelected, true);
-    });
+    }));
     s.ticker = gamethread::AddTicker("lobby", [](float dt) { Tick(dt); });
     QD_INFO(kTag, "initialized");
 }
 
 void LobbyShutdown() {
     auto& s = S();
+    if (!s.inited) return;
+    for (hooks::HookId id : s.hookIds) hooks::Remove(id);
+    s.hookIds.clear();
     if (s.ticker) {
         gamethread::RemoveTicker(s.ticker);
         s.ticker = 0;
     }
+    s.inited = false;
 }
 
 #if QD_DEV
@@ -430,7 +404,7 @@ void LobbyDebug(const std::string& args) {
     if (args.rfind("start", 0) == 0) {
         int slot = 0, isNew = 1;
         sscanf_s(args.c_str(), "start %d %d", &slot, &isNew);
-        if (SDK::UTitleScreenUI_C* t = FindTitle()) StartHere(t, slot, isNew != 0);
+        if (SDK::UTitleScreenUI_C* t = TitleScreen()) StartHere(t, slot, isNew != 0);
         else QD_WARN(kTag, "lobby start: no main menu");
         return;
     }
@@ -438,7 +412,7 @@ void LobbyDebug(const std::string& args) {
     std::string rows;
     for (const auto& r : v.rows)
         rows += std::string(rows.empty() ? "" : ",") + "{\"slot\":" + std::to_string(r.slot) + ",\"ready\":" + (r.ready ? "true" : "false") + "}";
-    SDK::UTitleScreenUI_C* t = FindTitle();
+    SDK::UTitleScreenUI_C* t = TitleScreen();
     bool enabled = true;
     if (t && t->LoadGameButton) {
         struct { bool v; } p{true};

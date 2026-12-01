@@ -81,9 +81,6 @@ bool Eq(const MsgEnemyEvent& a, const MsgEnemyEvent& b) {
 bool Eq(const MsgEnemyMontage& a, const MsgEnemyMontage& b) {
     return a.enemyId == b.enemyId && a.ownerSlot == b.ownerSlot && a.rate == b.rate && a.path == b.path;
 }
-bool Eq(const MsgEnemyBlob& a, const MsgEnemyBlob& b) {
-    return a.enemyId == b.enemyId && a.ownerSlot == b.ownerSlot && a.layout == b.layout && a.data == b.data;
-}
 bool Eq(const MsgDamageRequest& a, const MsgDamageRequest& b) {
     if (a.enemyId != b.enemyId || a.damage != b.damage || a.damageTags != b.damageTags ||
         a.dataTags.size() != b.dataTags.size() || a.sourceGuid != b.sourceGuid || a.attackerSlot != b.attackerSlot ||
@@ -272,13 +269,6 @@ void TestRoundTrips() {
     }
 
     {
-        MsgEnemyBlob eb;
-        eb.enemyId = 0x1122334455667788ull;
-        eb.ownerSlot = 2;
-        eb.layout = 0xCAFEF00Du;
-        for (int i = 0; i < 300; ++i) eb.data.push_back(static_cast<uint8_t>(i * 7));
-        RoundTrip("EnemyBlob", eb, MsgType::EnemyBlob);
-        RoundTrip("EnemyBlob(empty)", MsgEnemyBlob{}, MsgType::EnemyBlob);
         MsgEnemyMontage em;
         em.enemyId = 0x99AABBCCDDEEFF00ull;
         em.ownerSlot = 1;
@@ -286,13 +276,25 @@ void TestRoundTrips() {
         em.path = "/Game/Enemies/WhaleKing/Anims/WhaleKing_Bite_Mid_Montage.WhaleKing_Bite_Mid_Montage";
         RoundTrip("EnemyMontage", em, MsgType::EnemyMontage);
         RoundTrip("EnemyMontage(stop)", MsgEnemyMontage{}, MsgType::EnemyMontage);
-        std::vector<uint8_t> b = Encode(eb);
-        MsgEnemyBlob r;
+        std::vector<uint8_t> b = Encode(em);
+        MsgEnemyMontage r;
         b.pop_back();
         CHECK(!Decode(b.data(), b.size(), r));              // truncated
-        b = Encode(eb);
+        b = Encode(em);
         b[9] = static_cast<uint8_t>(kMaxPlayers);
         CHECK(!Decode(b.data(), b.size(), r));              // bad slot
+    }
+    {
+        const uint8_t raw[] = {1, 2, 3, 4};
+        ByteReader br(raw, sizeof(raw));
+        std::vector<uint8_t> got;
+        CHECK(br.Bytes(got, 3) && got == std::vector<uint8_t>({1, 2, 3}) && br.Remaining() == 1);
+        CHECK(!br.Bytes(got, 2) && !br.Ok());               // past the end: sticky failure
+        MsgCall big;                                        // over the cap: params go out empty (and a warning)
+        big.params.assign(kMaxCallParamBytes + 1, 7);
+        const std::vector<uint8_t> enc = Encode(big);
+        MsgCall back;
+        CHECK(Decode(enc.data(), enc.size(), back) && back.params.empty());
     }
 
     MsgDamageRequest dr;
@@ -312,7 +314,7 @@ void TestRoundTrips() {
     notify.flags = kDamageHitNotifyOnly;
     RoundTrip("DamageRequest(notify)", notify, MsgType::DamageRequest);
 
-    CHECK(kProtocolVersion == 15);   // v15: Character versions; v14: Voice; v13: Look; v12: Character; v11: Gift; v10: Lobby; v8: Party; v7: Call; v6: WorldFlags in use, Hazard
+    CHECK(kProtocolVersion == 17);   // v17: EnemyBlob removed (the full history is in Protocol.h)
     CHECK(static_cast<uint8_t>(MsgType::EnemyOwner) == 45);
     MsgEnemyOwner eo;
     eo.enemyId = 0x0123456789ABCDEFull;
@@ -679,7 +681,7 @@ void TestEncodeSplit() {
     uint64_t nextId = 0;
     bool     orderOk = true, sizeOk = true, decodeOk = true, seqOk = true;
     for (const auto& c : chunks) {
-        if (c.size() > 1100) sizeOk = false;
+        if (c.size() > kMaxUnreliablePayload) sizeOk = false;
         MsgEnemyStates part;
         if (!Decode(c.data(), c.size(), part)) {
             decodeOk = false;

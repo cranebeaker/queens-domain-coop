@@ -7,6 +7,8 @@
 #pragma once
 #include <cstdint>
 
+namespace SDK { class AFS_PlayerChar_C; }
+
 namespace qd::sync {
 
 constexpr int kCoopSlot = 8;   // the friend's co-op character (the menu shows 0 to 4)
@@ -23,5 +25,9 @@ void CharacterHostSaved();   // asked or loading: the waiting room leaves the me
 
 // Host: it starts a new game in `slot`, so the friends' characters kept for that slot belong to the old game.
 void CharacterHostNewGame(int slot);
+
+// Ends a teleport that never finished the game's own way, as F5 > Fix > Unstuck does (a stuck teleport leaves the
+// player with no input), and gives the input back. Game thread.
+void CharacterEndStuckTeleport(SDK::AFS_PlayerChar_C* p);
 
 }  // namespace qd::sync

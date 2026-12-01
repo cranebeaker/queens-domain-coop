@@ -26,7 +26,7 @@
 #include "qdcoop/net/Protocol.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/CoopInternal.h"
-#include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/sync/Difficulty.h"
 #include "qdcoop/sync/Lobby.h"
 #include "qdcoop/sync/Look.h"
 #include "qdcoop/ui/I18n.h"
@@ -81,21 +81,8 @@ Page& P() {
 }
 
 using umg::Call;
-using umg::ToText;
-
-SDK::UCommonTextBlock* PlayLabel(SDK::UObject* title) {
-    SDK::UClass* cls = SDK::UCommonTextBlock::StaticClass();
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (!o || o->IsDefaultObject() || !o->IsA(cls) || ue::Name(o) != "UseButtontext_2") continue;
-        for (SDK::UObject* out = o->Outer; out; out = out->Outer)
-            if (out == title) return static_cast<SDK::UCommonTextBlock*>(o);
-    }
-    return nullptr;
-}
-
 using umg::CopyFont;
+using umg::ToText;
 
 // A text block styled like Play Game's label. dim: greyed (information, not a button).
 SDK::UCommonTextBlock* NewText(SDK::UObject* outer, const std::string& text, float scale = 1.0f, bool dim = false,
@@ -104,20 +91,7 @@ SDK::UCommonTextBlock* NewText(SDK::UObject* outer, const std::string& text, flo
     SDK::UObject* o = SDK::UGameplayStatics::SpawnObject(SDK::UCommonTextBlock::StaticClass(), outer);
     if (!o) return nullptr;
     auto* label = static_cast<SDK::UCommonTextBlock*>(o);
-    if (SDK::UCommonTextBlock* m = p.model; m && ue::IsValid(m)) {
-        label->Style = m->Style;
-        SDK::Params::CommonTextBlock_SetStyle st{};
-        st.InStyle = m->Style;
-        Call(label, "SetStyle", st);
-        label->RenderTransform = m->RenderTransform;
-        label->RenderTransformPivot = m->RenderTransformPivot;
-        label->bDisplayAllCaps = m->bDisplayAllCaps;
-        CopyFont(label->Font, m->Font, scale);
-        label->ColorAndOpacity.SpecifiedColor = m->ColorAndOpacity.SpecifiedColor;
-        label->ColorAndOpacity.ColorUseRule = m->ColorAndOpacity.ColorUseRule;
-        label->ShadowOffset = m->ShadowOffset;
-        label->ShadowColorAndOpacity = m->ShadowColorAndOpacity;
-    }
+    if (SDK::UCommonTextBlock* m = p.model; m && ue::IsValid(m)) umg::CopyTextLook(label, m, scale);
     label->Justification = SDK::ETextJustify::Center;
     if (color) {
         label->ColorAndOpacity.SpecifiedColor = *color;
@@ -150,16 +124,7 @@ SDK::UFS_Button_C* NewButton(SDK::UWidget* content) {
         button->SpecialSounds = play->SpecialSounds;
         button->Style = play->Style;
     }
-    if (content && button->Subcontent) {
-        SDK::Params::ContentWidget_SetContent sc{};
-        sc.Content = content;
-        Call(button->Subcontent, "SetContent", sc);
-        struct { SDK::EHorizontalAlignment a; } fill{SDK::EHorizontalAlignment::HAlign_Fill};
-        if (SDK::UPanelSlot* ns = button->Subcontent->Slot)
-            if (SDK::UFunction* f = ue::FindFunction(ns, "SetHorizontalAlignment")) ue::CallFunction(ns, f, &fill);
-        if (sc.ReturnValue)
-            if (SDK::UFunction* f = ue::FindFunction(sc.ReturnValue, "SetHorizontalAlignment")) ue::CallFunction(sc.ReturnValue, f, &fill);
-    }
+    umg::SetContentFill(button->Subcontent, content);
     return button;
 }
 
@@ -169,18 +134,7 @@ SDK::UFS_Button_C* TextButton(const std::string& text, std::function<void()> act
     SDK::UFS_Button_C* b = NewButton(nullptr);
     if (!b) return nullptr;
     SDK::UObject* outer = b->WidgetTree ? static_cast<SDK::UObject*>(b->WidgetTree) : static_cast<SDK::UObject*>(b);
-    if (SDK::UCommonTextBlock* label = NewText(outer, text)) {
-        SDK::Params::ContentWidget_SetContent sc{};
-        sc.Content = label;
-        if (b->Subcontent) {
-            Call(b->Subcontent, "SetContent", sc);
-            struct { SDK::EHorizontalAlignment a; } fill{SDK::EHorizontalAlignment::HAlign_Fill};
-            if (SDK::UPanelSlot* ns = b->Subcontent->Slot)
-                if (SDK::UFunction* f = ue::FindFunction(ns, "SetHorizontalAlignment")) ue::CallFunction(ns, f, &fill);
-            if (sc.ReturnValue)
-                if (SDK::UFunction* f = ue::FindFunction(sc.ReturnValue, "SetHorizontalAlignment")) ue::CallFunction(sc.ReturnValue, f, &fill);
-        }
-    }
+    umg::SetContentFill(b->Subcontent, NewText(outer, text));
     p.actions[b] = std::move(action);
     return b;
 }
@@ -569,21 +523,8 @@ void Build() {
             auto* row = static_cast<SDK::UHorizontalBox*>(o);
             const int chosen = sync::LookLocalHead();   // smaller faces: the row must fit the column
             for (int i = 0; i < net::kLookHeads; ++i) {
-                char path[96];
-                std::snprintf(path, sizeof(path), "/Game/NPCs/Knight/Knight_Face_%02d_TX.Knight_Face_%02d_TX", i, i);
-                SDK::UObject* tex = ue::LoadObject(path);
-                SDK::UObject* io = SDK::UGameplayStatics::SpawnObject(SDK::UImage::StaticClass(), outer);
-                if (!io) continue;
-                auto* img = static_cast<SDK::UImage*>(io);
-                if (tex && tex->IsA(SDK::UTexture2D::StaticClass())) {
-                    SDK::Params::Image_SetBrushFromTexture bt{};
-                    bt.Texture = static_cast<SDK::UTexture2D*>(tex);
-                    bt.bMatchSize = false;
-                    Call(img, "SetBrushFromTexture", bt);
-                }
-                SDK::Params::Image_SetBrushSize bs{};
-                bs.DesiredSize = SDK::FVector2D{kFaceSize * 0.85f, kFaceSize * 0.85f};
-                Call(img, "SetBrushSize", bs);
+                SDK::UImage* img = NewFace(i, kFaceSize * 0.85f);
+                if (!img) continue;
                 SDK::UFS_Button_C* b = NewButton(img);
                 if (!b) continue;
                 SDK::Params::Widget_SetRenderOpacity op{};
@@ -675,7 +616,7 @@ void CoopPageOpen(SDK::UObject* titleObj) {
     p.pad.Bottom *= 0.5f;
     p.h = playSlot->HorizontalAlignment;
     p.v = playSlot->VerticalAlignment;
-    p.model = PlayLabel(title);
+    p.model = umg::PlayLabel(title);
     p.hidden.clear();
     for (int i = 0; i < p.box->Slots.Num(); ++i) {
         SDK::UPanelSlot* sl = p.box->Slots[i];
@@ -703,18 +644,15 @@ bool CoopPageIsOpen() { return P().open; }
 
 #if QD_DEV
 void CoopPageDebugOpen() {
-    SDK::UClass* cls = ue::FindClass("/Game/UI/Title/TitleScreenUI.TitleScreenUI_C");
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; cls && i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (o && !o->IsDefaultObject() && o->IsA(cls) && ue::IsValid(o)) {
-            char none = 0;   // past a first run's intro and language screen, as the lab's newgame does
-            Call(o, "SkipIntroSplashes", none);
-            Call(o, "ConfirmLanguage", none);
-            if (P().open) Close();
-            gamethread::Post([o] { if (ue::IsValid(o)) CoopPageOpen(o); });
-            return;
-        }
+    // Any title widget, even before its menu exists (sync::TitleScreen() waits for Play Game): a dev command, so the
+    // GObjects scan is fine.
+    if (SDK::UObject* o = ue::FindLiveInstance(ue::FindClass("/Game/UI/Title/TitleScreenUI.TitleScreenUI_C"))) {
+        char none = 0;   // past a first run's intro and language screen, as the lab's newgame does
+        Call(o, "SkipIntroSplashes", none);
+        Call(o, "ConfirmLanguage", none);
+        if (P().open) Close();
+        gamethread::Post([o] { if (ue::IsValid(o)) CoopPageOpen(o); });
+        return;
     }
     QD_WARN(kTag, "page: no main menu");
 }

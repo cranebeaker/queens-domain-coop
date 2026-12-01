@@ -1,4 +1,4 @@
-// QD Coop 鈥?core contracts. Signatures here are the contract; implementations live in the matching .cpp.
+// QD Coop — core contracts. Signatures here are the contract; implementations live in the matching .cpp.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -12,8 +12,6 @@ namespace qd::core {
 // Called by the xinput1_3 proxy from a worker thread (never under the loader lock).
 // Spawns the init thread: waits for GObjects + GEngine->GameViewport, then installs hooks, then calls every OnReady handler.
 void Start(uint32_t mainThreadId);
-void Stop();
-bool IsReady();
 uint32_t GameThreadId();
 bool IsInGameThread();
 // Modules register here before Start(); handlers run once on the game thread when the engine is ready.

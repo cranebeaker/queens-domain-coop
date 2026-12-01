@@ -5,6 +5,11 @@
 // player (from the same interpolated poses the puppets use) sets their volume and side. The speakers pull the mix on their
 // own thread. Voice datagrams are net::MsgType::Voice followed by the voice wire bytes, unreliable; the host relays.
 //
+// Threads: the session's sending half (encoding, relaying) is game thread only and runs without a lock. The hearing
+// half (the receiver: jitter buffers, decoders, the mix) belongs to the speakers' thread: the game thread hands it
+// received frames, players who left and everyone's placement through a small inbox (g_rxMx, held only to copy), and
+// reads back who is heard and how loud the same way. So neither thread waits for the other's Opus work.
+//
 // Include order: SDK headers FIRST (see GameQueries.cpp for why).
 #include "SDK/Engine_classes.hpp"
 #include "SDK/FS_PlayerChar_classes.hpp"
@@ -15,9 +20,9 @@
 #include "qdcoop/core/Core.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/net/Protocol.h"
 #include "qdcoop/sync/Coop.h"
-#include "qdcoop/sync/EnemySync.h"
 #include "qdcoop/sync/PlayerSync.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
@@ -36,6 +41,7 @@
 #include <set>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -49,10 +55,13 @@ namespace {
 using namespace nvcoop::voice;
 constexpr const char* kTag = "voice";
 
-VoiceSettings g_set;
-std::mutex g_mtx;   // the session and what the speaker thread reads
+VoiceSettings g_set;   // game thread
+// read-only copy of g_set for the render thread (replaced, never changed, by SetSetting / VoiceInit)
+std::shared_ptr<const VoiceSettings> g_setShared = std::make_shared<const VoiceSettings>();
 std::unique_ptr<IVoiceCodecFactory> g_codecs;
 bool g_codecFailed = false;
+// Set and reset on the game thread only while the speakers' thread is stopped (Build starts it after, Teardown stops it
+// before), so that thread may use g_session->rx() without a lock.
 std::unique_ptr<VoiceSession> g_session;
 bool g_isHost = false;
 uint8_t g_self = 0xFF;
@@ -63,6 +72,69 @@ PcmQueue g_queue;
 AudioCapture g_capture;
 AudioPlayback g_playback;
 
+// ---- the inbox between the game thread and the speakers' thread
+struct RxOp {
+    bool left = false;   // the player left (forget their stream) instead of a frame
+    uint8_t who = 0, flags = 0;
+    uint16_t seq = 0;
+    uint8_t size = 0;
+    std::array<uint8_t, kMaxPayload> payload{};
+};
+static_assert(kMaxPayload <= 0xFF, "RxOp::size is a byte");
+// ~0.3 s of four talkers: past that the speakers' thread is stuck (or has no device) and new frames are dropped
+constexpr size_t kMaxPendingFrames = 64;
+std::mutex g_rxMx;
+std::vector<RxOp> g_rxInbox;               // game -> speakers, in arrival order (under g_rxMx)
+Placement g_rxPlaces[kMaxSlots];           // game -> speakers, latest (under g_rxMx)
+std::array<bool, kMaxSlots> g_rxTalking{};   // speakers -> game (under g_rxMx)
+std::array<float, kMaxSlots> g_rxGain{};
+std::vector<RxOp> g_rxWork;                // speakers' thread only: the inbox taken out, kept for its capacity
+
+void QueueRx(const RxOp& op) {
+    std::lock_guard lk(g_rxMx);
+    if (!op.left && g_rxInbox.size() >= kMaxPendingFrames) return;
+    g_rxInbox.push_back(op);
+}
+
+// The speakers' thread: everything that arrived since the last block goes into the receiver, then the mix.
+void RenderVoices(int16_t* stereo, size_t frames) {
+    if (!g_session) {
+        std::memset(stereo, 0, frames * 2 * sizeof(int16_t));
+        return;
+    }
+    Placement places[kMaxSlots];
+    {
+        std::lock_guard lk(g_rxMx);
+        g_rxWork.swap(g_rxInbox);   // the inbox gets the (empty) work buffer back, keeping both capacities
+        std::copy(std::begin(g_rxPlaces), std::end(g_rxPlaces), places);
+    }
+    VoiceReceiver& rx = g_session->rx();
+    for (const RxOp& op : g_rxWork) {
+        if (op.left) rx.forget(op.who);
+        else rx.push(op.who, op.seq, op.flags, op.payload.data(), op.size);
+    }
+    g_rxWork.clear();
+    for (uint8_t slot = 0; slot < kMaxSlots; ++slot) rx.setPlacement(slot, places[slot]);
+    rx.render(stereo, frames);
+    std::array<bool, kMaxSlots> talking{};
+    std::array<float, kMaxSlots> gain{};
+    for (uint8_t slot = 0; slot < kMaxSlots; ++slot) {
+        talking[slot] = rx.talking(slot);
+        gain[slot] = rx.gainOf(slot);
+    }
+    std::lock_guard lk(g_rxMx);
+    g_rxTalking = talking;
+    g_rxGain = gain;
+}
+
+void ClearRx() {
+    std::lock_guard lk(g_rxMx);
+    g_rxInbox.clear();
+    std::fill(std::begin(g_rxPlaces), std::end(g_rxPlaces), Placement{});
+    g_rxTalking = {};
+    g_rxGain = {};
+}
+
 // dev / test controls
 bool g_forceKey = false, g_tone = false;
 uint64_t g_toneSamples = 0, g_toneLastMs = 0;
@@ -71,6 +143,8 @@ uint64_t g_toneSamples = 0, g_toneLastMs = 0;
 struct View {
     bool on = false, inSession = false, talking = false, micFailed = false, speakersFailed = false;
     bool global = false;   // everyone heard evenly (lobby, loading, cutscene)
+    uint8_t self = 0xFF;   // the local slot (0xFF: none)
+    std::shared_ptr<const VoiceSettings> settings = std::make_shared<const VoiceSettings>();
     float level = 0;
     std::array<bool, kMaxSlots> heard{}, present{}, muted{};
     std::array<float, kMaxSlots> gain{};
@@ -83,7 +157,7 @@ std::mutex g_devMx;
 std::vector<std::string> g_mics, g_speakers;
 double g_devNext = 0;
 void RefreshDevices() {
-    const double now = static_cast<double>(GetTickCount64()) / 1000.0;
+    const double now = util::NowSec();
     if (now < g_devNext) return;
     g_devNext = now + 5.0;
     auto mics = ListDevices(true), spk = ListDevices(false);
@@ -96,19 +170,15 @@ void RefreshDevices() {
 std::atomic<bool> g_micTest{false};
 bool g_testRunning = false;
 
-uint64_t NowMs() { return static_cast<uint64_t>(GetTickCount64()); }
-
 std::filesystem::path IniPath() { return std::filesystem::path(paths::ModSaved()) / L"voice.ini"; }
 
 IniGetter Getter() {
     const std::wstring ini = IniPath().wstring();
     return [ini](const char* section, const char* key, const char* def) -> std::string {
         wchar_t buf[256] = {};
-        const std::wstring s(section, section + std::strlen(section)), k(key, key + std::strlen(key)), d(def, def + std::strlen(def));
-        GetPrivateProfileStringW(s.c_str(), k.c_str(), d.c_str(), buf, 256, ini.c_str());
-        std::string out;
-        for (const wchar_t* p = buf; *p; ++p) out += static_cast<char>(*p < 128 ? *p : '?');
-        return out;
+        GetPrivateProfileStringW(util::Utf8ToWide(section).c_str(), util::Utf8ToWide(key).c_str(),
+                                 util::Utf8ToWide(def).c_str(), buf, 256, ini.c_str());
+        return util::WideToUtf8(buf);
     };
 }
 
@@ -116,9 +186,10 @@ IniGetter Getter() {
 void SetSetting(const char* key, const std::string& value) {
     std::error_code ec;
     std::filesystem::create_directories(IniPath().parent_path(), ec);
-    const std::wstring k(key, key + std::strlen(key)), v(value.begin(), value.end());
-    WritePrivateProfileStringW(L"voice", k.c_str(), v.c_str(), IniPath().wstring().c_str());
+    WritePrivateProfileStringW(L"voice", util::Utf8ToWide(key).c_str(), util::Utf8ToWide(value).c_str(),
+                               IniPath().wstring().c_str());
     g_set = readSettings(Getter());
+    g_setShared = std::make_shared<const VoiceSettings>(g_set);
     g_rebuild = true;
     if (g_testRunning) {   // the test microphone follows the new device
         g_capture.stop();
@@ -167,11 +238,9 @@ Where Speaker(uint8_t slot) {
 
 void Teardown() {
     g_capture.stop();
-    g_playback.stop();
-    {
-        std::lock_guard lk(g_mtx);
-        g_session.reset();
-    }
+    g_playback.stop();   // joins the speakers' thread: nothing uses g_session there any more
+    g_session.reset();
+    ClearRx();
     g_self = 0xFF;
     std::fill(std::begin(g_wasIn), std::end(g_wasIn), false);
     g_queue.clear();
@@ -207,29 +276,40 @@ bool Build(bool isHost, uint8_t self) {
     cfg.self = self;
     cfg.tx = txConfigFrom(g_set);
     cfg.jitter = jitterConfigFrom(g_set);
-    {
-        std::lock_guard lk(g_mtx);
-        g_session = std::make_unique<VoiceSession>(cfg, *g_codecs, SendDatagram, Clients);
-        g_session->rx().setMasterVolume(g_set.volume);
-        for (uint8_t s : g_set.muted) g_session->rx().setMuted(s, true);
-    }
+    // built before the speakers' thread starts (it is stopped here: Teardown ran or it never started)
+    ClearRx();
+    g_session = std::make_unique<VoiceSession>(cfg, *g_codecs, SendDatagram, Clients);
+    g_session->rx().setMasterVolume(g_set.volume);
+    for (uint8_t s : g_set.muted) g_session->rx().setMuted(s, true);
+    VoiceSession::RxForward fwd;
+    fwd.frame = [](uint8_t who, uint16_t seq, uint8_t flags, const uint8_t* data, size_t size) {
+        RxOp op;
+        op.who = who;
+        op.seq = seq;
+        op.flags = flags;
+        op.size = static_cast<uint8_t>(std::min(size, op.payload.size()));
+        std::memcpy(op.payload.data(), data, op.size);
+        QueueRx(op);
+    };
+    fwd.left = [](uint8_t who) {
+        RxOp op;
+        op.left = true;
+        op.who = who;
+        QueueRx(op);
+    };
+    g_session->forwardRx(std::move(fwd));
     g_isHost = isHost;
     g_self = self;
     g_queue.clear();
     g_capture.start(g_set.micDevice, &g_queue);
-    g_playback.start(g_set.speakerDevice, [](int16_t* stereo, size_t frames) {
-        std::lock_guard lk(g_mtx);
-        if (g_session) g_session->render(stereo, frames);
-        else std::memset(stereo, 0, frames * 2 * sizeof(int16_t));
-    });
+    g_playback.start(g_set.speakerDevice, RenderVoices);
     QD_INFO(kTag, "voice chat up as {} slot {} ({})", isHost ? "host" : "client", self, describe(g_set));
     return true;
 }
 
-void OnVoice(uint8_t fromSlot, const uint8_t* data, size_t size) {
+void OnVoice(uint8_t fromSlot, const uint8_t* data, size_t size) {   // game thread
     if (size < 2) return;
-    std::lock_guard lk(g_mtx);
-    if (g_session) g_session->onDatagram(fromSlot, data + 1, size - 1, NowMs());
+    if (g_session) g_session->onDatagram(fromSlot, data + 1, size - 1, util::NowMs());
 }
 
 bool TalkKeyDown() {
@@ -277,6 +357,7 @@ void Tick(float) {
         std::lock_guard lk(g_viewMx);
         const float last = g_view.level;
         g_view = View{};
+        g_view.settings = g_setShared;
         g_view.on = g_set.enabled;
         g_view.level = g_testRunning ? (level > 0 ? level : last * 0.9f) : 0;
         g_view.micFailed = failed;
@@ -298,14 +379,11 @@ void Tick(float) {
     for (uint8_t s : Clients()) inNow[s] = true;
     if (!host) inNow[0] = true;
     for (uint8_t s = 0; s < kMaxSlots; ++s) {
-        if (g_wasIn[s] && !inNow[s]) {
-            std::lock_guard lk(g_mtx);
-            if (g_session) g_session->playerLeft(s);
-        }
+        if (g_wasIn[s] && !inNow[s] && g_session) g_session->playerLeft(s);   // queued behind their last frames
         g_wasIn[s] = inNow[s];
     }
 
-    const uint64_t now = NowMs();
+    const uint64_t now = util::NowMs();
     const bool keyDown = g_forceKey || TalkKeyDown();
     const Where me = Listener();
     const PlacementConfig pc = placementConfigFrom(g_set);
@@ -313,6 +391,8 @@ void Tick(float) {
     View v;
     v.on = true;
     v.inSession = true;
+    v.self = *local;
+    v.settings = g_setShared;
     for (const auto& m : coop::Members())
         if (m.present && m.slot < kMaxSlots) v.names[m.slot] = m.name;
     // 1.6.7: no body of our own (the lobby on the main menu, a level loading) or a cutscene: everyone in the session is
@@ -328,9 +408,8 @@ void Tick(float) {
         v.present[slot] = global ? memberIn[slot] : them.present;
     }
     v.global = global;
-    {
-        std::lock_guard lk(g_mtx);
-        if (!g_session) return;
+    if (!g_session) return;
+    {   // the microphone: encoded and sent right here (the sending half is game thread only, no lock)
         int16_t frame[kFrameSamples];
         int fed = 0;
         if (g_tone) {
@@ -349,16 +428,20 @@ void Tick(float) {
                 ++fed;
             }
         }
-        for (uint8_t slot = 0; slot < kMaxSlots; ++slot) g_session->rx().setPlacement(slot, places[slot]);
         v.talking = g_session->tx().talking();
         v.level = static_cast<float>(g_session->tx().level());
+    }
+    {   // the hearing half: placements to the speakers' thread, who is heard back from it
+        std::lock_guard lk(g_rxMx);
+        std::copy(std::begin(places), std::end(places), g_rxPlaces);
         for (uint8_t slot = 0; slot < kMaxSlots; ++slot) {
             if (slot == *local) continue;
-            v.heard[slot] = g_session->rx().talking(slot);
-            v.gain[slot] = g_session->rx().gainOf(slot);
-            v.muted[slot] = g_session->rx().muted(slot);
+            v.heard[slot] = g_rxTalking[slot];
+            v.gain[slot] = g_rxGain[slot];
         }
     }
+    for (uint8_t slot = 0; slot < kMaxSlots; ++slot)
+        if (slot != *local) v.muted[slot] = g_set.muted.count(slot) != 0;   // what the session was built with
     v.micFailed = g_capture.failed();
     v.speakersFailed = g_playback.failed();
     std::lock_guard lk(g_viewMx);
@@ -418,7 +501,7 @@ const int kKeys[] = {0xA4 /*LAlt*/, 'V', 'B', 'T', 'X', 0x14 /*Caps*/, 0x05 /*Mo
 
 void DrawTab() {
     const View v = ViewNow();
-    const VoiceSettings s = g_set;   // read on the render thread: plain values, changed only through SetSetting posts
+    const VoiceSettings& s = *v.settings;   // the game thread's settings as of its last tick (never changed in place)
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("%s", ui::Tr("voice.help"));
     ImGui::PopTextWrapPos();
@@ -544,7 +627,7 @@ void DrawTab() {
     ImGui::Spacing();
     // the others: heard or not, how loud, mute
     for (uint8_t slot = 0; slot < kMaxSlots; ++slot) {
-        if (v.names[slot].empty() || slot == coop::LocalSlot().value_or(0xFF)) continue;
+        if (v.names[slot].empty() || slot == v.self) continue;
         ImGui::PushID(slot);
         bool muted = v.muted[slot];
         if (ImGui::Checkbox(ui::Tr("voice.mute"), &muted)) {
@@ -574,6 +657,7 @@ void DrawTab() {
 void VoiceInit() {
     g_set = readSettings(Getter());
     if (!g_set.warnings.empty()) QD_WARN(kTag, "voice.ini: {}", g_set.warnings);
+    g_setShared = std::make_shared<const VoiceSettings>(g_set);
     // Queen's Domain is in centimetres: unless voice.ini says otherwise, full volume within 4 m, silent past 30 m
     {
         wchar_t buf[32] = {};
@@ -582,14 +666,13 @@ void VoiceInit() {
         GetPrivateProfileStringW(L"voice", L"full_range", L"", buf, 32, IniPath().wstring().c_str());
         if (!buf[0]) g_set.fullRange = 400.0f;
     }
+    g_setShared = std::make_shared<const VoiceSettings>(g_set);
     coop::On(net::MsgType::Voice, OnVoice);
     gamethread::AddTicker("voice", [](float dt) { Tick(dt); });
     ui::AddMenuTab("voice", "tab.voice", DrawTab, 40);
     ui::AddHudDrawer("voice", DrawIndicator);
     QD_INFO(kTag, "initialized ({})", describe(g_set));
 }
-
-void VoiceShutdown() { Teardown(); }
 
 #if QD_DEV
 void VoiceDebug(const std::string& args) {
@@ -601,14 +684,11 @@ void VoiceDebug(const std::string& args) {
         heard += std::string(s ? "," : "") + "{\"heard\":" + (v.heard[s] ? "true" : "false") + ",\"gain\":" + std::to_string(v.gain[s]) +
                  ",\"present\":" + (v.present[s] ? "true" : "false") + "}";
     uint64_t sent = 0, received = 0, relayed = 0, played = 0;
-    {
-        std::lock_guard lk(g_mtx);
-        if (g_session) {
-            sent = g_session->stats().sent;
-            received = g_session->stats().received;
-            relayed = g_session->stats().relayed;
-            played = g_session->stats().played;
-        }
+    if (g_session) {   // the session's counters are the sending half's: game thread
+        sent = g_session->stats().sent;
+        received = g_session->stats().received;
+        relayed = g_session->stats().relayed;
+        played = g_session->stats().played;
     }
     QD_INFO(kTag, "voice status {{\"on\":{},\"global\":{},\"talking\":{},\"tone\":{},\"key\":{},\"sent\":{},\"received\":{},\"relayed\":{},\"played\":{},"
                   "\"mic\":{},\"speakers\":{},\"slots\":[{}]}}",

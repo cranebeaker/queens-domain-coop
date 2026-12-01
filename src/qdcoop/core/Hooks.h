@@ -37,8 +37,7 @@ using PreCallback  = std::function<bool(CallInfo&)>;
 using PostCallback = std::function<void(CallInfo&)>;
 using HookId = uint32_t;
 
-bool Init();      // called by core once the engine is ready
-void Shutdown();
+bool Init();      // called by core once the engine is ready (hooks stay installed until the process exits)
 
 // functionPath: full UFunction path name, e.g. "/Script/QueensDomain.FS_EnemyCharacterBase:GetTargetPlayer"
 // or "/Game/Blueprints/ItemPickup_Base.ItemPickup_Base_C:Interact". Resolved lazily (BP classes may load later;

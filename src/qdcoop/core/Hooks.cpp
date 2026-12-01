@@ -150,7 +150,6 @@ void*             g_peTarget = nullptr;
 void*             g_piTarget = nullptr;
 void*             g_plsfTarget = nullptr;
 std::atomic<bool> g_installed{false};
-gamethread::TickerId g_maintTicker = 0;
 
 enum class FrameCheck : int { Unknown, Ok, Broken };
 FrameCheck g_piCheck = FrameCheck::Unknown;    // game thread only
@@ -545,11 +544,10 @@ void Detour_ProcessLocalScriptFunction(SDK::UObject* ctx, FFrame& stack, void* r
 uintptr_t ImageBase() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
 
 bool InMainImage(const void* p) {
-    const uintptr_t base = ImageBase();
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    uintptr_t lo = 0, hi = 0;
+    util::MainImageRange(lo, hi);
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    return a >= base && a < base + nt->OptionalHeader.SizeOfImage;
+    return a >= lo && a < hi;
 }
 
 // SEH-protected (no C++ objects). Returns vtable[ProcessEventIdx] of the first non-actor UObject.
@@ -719,14 +717,15 @@ bool Init() {
         return false;
     }
     g_installed.store(true);
-    g_maintTicker = gamethread::AddTicker("qd.hooks.maintain", [](float) { ResolveTick(); });
+    gamethread::AddTicker("qd.hooks.maintain", [](float) { ResolveTick(); });
     QD_INFO(kTag, "hooks installed (ProcessEvent, ProcessInternal{})", g_plsfTarget ? ", ProcessLocalScriptFunction" : "");
     return true;
 }
 
 // ------------------------------------------------------------------ native function posts
-constexpr size_t kFuncNative = 0xD8;   // UFunction::Func (see the layout note at the top)
 using NativeFn = void (*)(SDK::UObject* context, FFrame& stack, void* result);
+// UFunction::Func (the SDK's ExecFunction), seen with the real signature of a native thunk.
+NativeFn* NativeEntry(SDK::UFunction* fn) { return reinterpret_cast<NativeFn*>(&fn->ExecFunction); }
 
 struct NativeSlot {
     SDK::UFunction*    function = nullptr;
@@ -750,33 +749,6 @@ void NativeThunk(SDK::UObject* context, FFrame& stack, void* result) {
 constexpr NativeFn kNativeThunks[kMaxNativePosts] = {&NativeThunk<0>, &NativeThunk<1>, &NativeThunk<2>, &NativeThunk<3>,
                                                      &NativeThunk<4>, &NativeThunk<5>, &NativeThunk<6>, &NativeThunk<7>};
 
-bool InGameImage(const void* p) {
-    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    const auto* q = static_cast<const uint8_t*>(p);
-    return q >= base && q < base + nt->OptionalHeader.SizeOfImage;
-}
-
-void RestoreNativePosts() {
-    for (NativeSlot& slot : g_native) {
-        if (!slot.function || !slot.original) continue;
-        if (ue::IsValid(slot.function))
-            *reinterpret_cast<NativeFn*>(reinterpret_cast<uint8_t*>(slot.function) + kFuncNative) = slot.original;
-        slot = {};
-    }
-}
-
-void Shutdown() {
-    RestoreNativePosts();
-    if (!g_installed.exchange(false)) return;
-    if (g_maintTicker) gamethread::RemoveTicker(g_maintTicker);
-    g_maintTicker = 0;
-    // Disable only: trampolines may still be on some thread's stack, so MinHook is not uninitialized.
-    MH_DisableHook(MH_ALL_HOOKS);
-    QD_INFO(kTag, "hooks disabled");
-}
-
 SDK::UObject* NativeContext() { return g_nativeContext; }
 
 bool AddNativePost(const char* functionPath, NativePostCallback cb) {
@@ -786,7 +758,7 @@ bool AddNativePost(const char* functionPath, NativePostCallback cb) {
         QD_WARN(kTag, "native post: {} not found", functionPath);
         return false;
     }
-    NativeFn* entry = reinterpret_cast<NativeFn*>(reinterpret_cast<uint8_t*>(fn) + kFuncNative);
+    NativeFn* entry = NativeEntry(fn);
     for (int i = 0; i < kMaxNativePosts; ++i) {
         if (g_native[i].function == fn) {
             g_native[i].cb = std::move(cb);
@@ -796,7 +768,7 @@ bool AddNativePost(const char* functionPath, NativePostCallback cb) {
     for (int i = 0; i < kMaxNativePosts; ++i) {
         NativeSlot& slot = g_native[i];
         if (slot.function) continue;
-        if (!*entry || !InGameImage(reinterpret_cast<const void*>(*entry))) {
+        if (!*entry || !InMainImage(reinterpret_cast<const void*>(*entry))) {
             QD_WARN(kTag, "native post: {} has no native entry inside the game image, not hooked", functionPath);
             return false;
         }

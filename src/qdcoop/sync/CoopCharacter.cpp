@@ -27,6 +27,7 @@
 #include "qdcoop/core/Core.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/net/Protocol.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/CoopInternal.h"
@@ -54,8 +55,6 @@ namespace {
 
 namespace fs = std::filesystem;
 constexpr const char* kTag = "character";
-constexpr const char* kTitleClass = "/Game/UI/Title/TitleScreenUI.TitleScreenUI_C";
-constexpr const char* kSaveFunctionsClass = "/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C";
 constexpr size_t kChunk = 1000;
 constexpr int kSuspendSlots = 4;          // suspend saves the game may keep per slot (index 0..3)
 constexpr double kUploadCheckSec = 5.0;
@@ -64,9 +63,6 @@ constexpr double kSaveEverySec = 120.0;      // the co-op character is written t
 constexpr double kTeleportStuckSec = 25.0;   // a teleport that has not ended by then is ended the game's own way
 constexpr double kDeathReloadSec = 180.0;   // died this recently before the world changed: a death reload
 constexpr int    kHostHistory = 5;           // older copies the host keeps of each character
-
-using Clock = std::chrono::steady_clock;
-double Now() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
 
 struct Incoming {   // one file arriving in chunks
     uint32_t id = 0, total = 0, version = 0;
@@ -107,9 +103,12 @@ struct State {
     double nextSave = 0;
     bool wasInSession = false;
     double nextUploadCheck = 0;
-    double nextTitleCheck = 0;
-    SDK::UTitleScreenUI_C* title = nullptr;
     fs::file_time_type lastSentTime{};
+    // where the co-op files are: found by walking SaveGames, so kept for the session (forgotten when it starts or
+    // ends, and when a file was not where it should be)
+    bool filesSession = false;
+    std::optional<fs::path> saveDir;
+    std::optional<std::vector<fs::path>> coopFiles;
     std::optional<float> savedSelectedSlot;   // the friend's own last-picked slot, put back afterwards
 
     // host
@@ -119,30 +118,6 @@ struct State {
 State& S() {
     static State s;
     return s;
-}
-
-template <class P>
-bool Call(SDK::UObject* obj, const char* fn, P& params) {
-    SDK::UFunction* f = obj ? ue::FindFunction(obj, fn) : nullptr;
-    if (!f) {
-        QD_WARN(kTag, "{} not found on {}", fn, obj ? ue::ClassName(obj) : std::string("null"));
-        return false;
-    }
-    ue::CallFunction(obj, f, &params);
-    return true;
-}
-
-SDK::UObject* SaveFunctions() {
-    SDK::UClass* c = ue::FindClass(kSaveFunctionsClass);
-    return c ? c->ClassDefaultObject : nullptr;
-}
-
-std::wstring Widen(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
 }
 
 // The file name (no folder, no ".sav") the game uses for a slot.
@@ -162,7 +137,7 @@ std::wstring SlotName(int slot, bool suspend, int suspendIndex) {
 }
 
 // The folder the game's saves are in: Saved\SaveGames, or its sub-folder that holds the system save.
-fs::path SaveDir() {
+fs::path FindSaveDir() {
     // 1.6.23: the game's own Saved folder (an install that keeps saves next to the game, like the lab's copies, does
     // not use %LOCALAPPDATA%)
     fs::path saved = paths::GameSaved();
@@ -190,6 +165,18 @@ fs::path SaveDir() {
     return best;
 }
 
+// Forgets where the save files are (they are looked for again on the next use).
+void ForgetSaveFiles() {
+    S().saveDir.reset();
+    S().coopFiles.reset();
+}
+
+const fs::path& SaveDir() {
+    auto& s = S();
+    if (!s.saveDir) s.saveDir = FindSaveDir();
+    return *s.saveDir;
+}
+
 // 1.6.23: a slot's file. The game can name a slot by its full path ("FULLPATH:../../../QueensDomain/Saved/SaveGames/
 // <id>/World8.sav", relative to the game's folder): taken as a plain name, ".sav" went on the end of that path and the
 // file was never found (the friend's character never reached the host). Empty: no name.
@@ -207,12 +194,17 @@ fs::path SlotFile(int slot, bool suspend, int suspendIndex) {
     return SaveDir() / (n + L".sav");
 }
 
-std::vector<fs::path> CoopFiles() {
-    std::vector<fs::path> out;
-    if (fs::path f = SlotFile(kCoopSlot, false, 0); !f.empty()) out.push_back(f);
-    for (int i = 0; i < kSuspendSlots; ++i)
-        if (fs::path f = SlotFile(kCoopSlot, true, i); !f.empty()) out.push_back(f);
-    return out;
+// The co-op character's main file and its suspend saves.
+const std::vector<fs::path>& CoopFiles() {
+    auto& s = S();
+    if (!s.coopFiles) {
+        std::vector<fs::path> out;
+        if (fs::path f = SlotFile(kCoopSlot, false, 0); !f.empty()) out.push_back(f);
+        for (int i = 0; i < kSuspendSlots; ++i)
+            if (fs::path f = SlotFile(kCoopSlot, true, i); !f.empty()) out.push_back(f);
+        s.coopFiles = std::move(out);
+    }
+    return *s.coopFiles;
 }
 
 bool ReadFile(const fs::path& p, std::vector<uint8_t>& out) {
@@ -246,26 +238,12 @@ std::optional<uint64_t> PeerOfSlot(uint8_t slot) {
     return std::nullopt;
 }
 
-SDK::UTitleScreenUI_C* FindTitle() {
-    SDK::UClass* cls = ue::FindClass(kTitleClass);
-    if (!cls) return nullptr;
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (o && !o->IsDefaultObject() && o->IsA(cls) && ue::IsValid(o)) {
-            auto* t = static_cast<SDK::UTitleScreenUI_C*>(o);
-            if (t->LoadGameButton && ue::IsValid(t->LoadGameButton)) return t;
-        }
-    }
-    return nullptr;
-}
-
 SDK::UFS_SystemSave_C* SystemSave(SDK::UObject* ctx) {
     SDK::UObject* cdo = SaveFunctions();
     if (!cdo) return nullptr;
     SDK::Params::SaveFunctions_C_GetActiveSystemSave p{};
     p.__WorldContext = ctx;
-    if (!Call(cdo, "GetActiveSystemSave", p)) return nullptr;
+    if (!ue::Call(cdo, "GetActiveSystemSave", p)) return nullptr;
     return p.ActiveSave;
 }
 
@@ -296,7 +274,7 @@ int32_t ActiveVersion(SDK::UObject* ctx) {
     if (!cdo) return 0;
     SDK::Params::SaveFunctions_C_GetActiveSave p{};
     p.__WorldContext = ctx;
-    if (!Call(cdo, "GetActiveSave", p)) return 0;
+    if (!ue::Call(cdo, "GetActiveSave", p)) return 0;
     return VersionOf(p.ActiveSave);
 }
 
@@ -317,11 +295,7 @@ void BackUpLocal(const char* why) {
 
 // The game's own save of the active save (what a checkpoint writes), here: the co-op character's file.
 void SaveNow(SDK::UObject* ctx, const char* why) {
-    SDK::UObject* cdo = SaveFunctions();
-    if (!cdo || !ctx) return;
-    SDK::Params::SaveFunctions_C_SaveGameToDisk p{};
-    p.__WorldContext = ctx;
-    if (Call(cdo, "SaveGameToDisk", p)) QD_INFO(kTag, "co-op character saved ({})", why);
+    if (SaveGameToDisk(ctx)) QD_INFO(kTag, "co-op character saved ({})", why);
 }
 
 fs::path HostVersionFile(const fs::path& store) {
@@ -395,11 +369,13 @@ bool Collect(Incoming& in, const net::MsgCharacter& m) {
 void LoadCoopSlot(SDK::UTitleScreenUI_C* title) {
     auto& s = S();
     // Nothing is ever deleted: what is replaced moves to ModSaved\characters\backup.
+    ForgetSaveFiles();   // a fresh look at the save folder for this boot
     if (s.togetherFresh) BackUpLocal("a new game started together: a fresh character");
     if (s.haveData && !s.data.empty()) {
         BackUpLocal("the host has a newer copy");
         const fs::path file = SlotFile(kCoopSlot, false, 0);
         if (file.empty() || !WriteFileAtomic(file, s.data)) {
+            ForgetSaveFiles();
             QD_WARN(kTag, "could not write the co-op character to {}; starting a fresh one", file.string());
         } else {
             QD_INFO(kTag, "co-op character from the host written to {} ({} bytes)", file.string(), s.data.size());
@@ -418,10 +394,10 @@ void LoadCoopSlot(SDK::UTitleScreenUI_C* title) {
     s.place = s.togetherFresh ? Place::None : Place::Settle;
     s.placeAt = 0;
     s.gotWhere = false;
-    s.nextSave = Now() + kSaveEverySec;
+    s.nextSave = util::NowSec() + kSaveEverySec;
     s.lastSentTime = {};
-    s.nextUploadCheck = Now() + kUploadCheckSec;
-    Call(title, "Load Slot", p);
+    s.nextUploadCheck = util::NowSec() + kUploadCheckSec;
+    ue::Call(title, "Load Slot", p);
     ui::Toast(ui::Tr(s.haveData || s.localVersion > 0 ? "char.loading" : "char.fresh"), ui::ToastKind::Info, 5.0f);
 }
 
@@ -448,11 +424,16 @@ void UploadIfChanged() {
         for (const auto& f : CoopFiles()) names += " " + f.string();
         QD_WARN(kTag, "co-op character upload: no file found in{}", names);
     }
+    if (newest.empty()) ForgetSaveFiles();   // not written yet, or somewhere else: look again next time
     if (newest.empty() || t <= s.lastSentTime) return;
     // let the game finish writing: a file younger than 2 s waits for the next check
     if (fs::file_time_type::clock::now() - t < std::chrono::seconds(2)) return;
     std::vector<uint8_t> bytes;
-    if (!ReadFile(newest, bytes) || bytes.empty() || bytes.size() > net::kMaxCharacterBytes) return;
+    if (!ReadFile(newest, bytes)) {
+        ForgetSaveFiles();
+        return;
+    }
+    if (bytes.empty() || bytes.size() > net::kMaxCharacterBytes) return;
     s.lastSentTime = t;
     const uint32_t version = static_cast<uint32_t>(std::max(0, ActiveVersion(ue::LocalCharacter())));
     SendFile(0, 1, bytes, version);
@@ -508,7 +489,7 @@ void OnCharacter(uint8_t fromSlot, const uint8_t* data, size_t size) {
             SDK::UObject* cdo = SaveFunctions();
             SDK::Params::SaveFunctions_C_GetActiveSave gs{};
             gs.__WorldContext = ue::LocalCharacter();
-            if (cdo && gs.__WorldContext && Call(cdo, "GetActiveSave", gs) && gs.ActiveSave) {
+            if (cdo && gs.__WorldContext && ue::Call(cdo, "GetActiveSave", gs) && gs.ActiveSave) {
                 SDK::UObject* loc = gs.ActiveSave->LastTouchedCheckpoint ? static_cast<SDK::UObject*>(gs.ActiveSave->LastTouchedCheckpoint)
                                                                          : static_cast<SDK::UObject*>(gs.ActiveSave->SavePointID);
                 if (loc && ue::IsValid(loc)) where = ue::PathName(loc);
@@ -592,14 +573,6 @@ void OnCharacter(uint8_t fromSlot, const uint8_t* data, size_t size) {
     }
 }
 
-void EndTeleport(SDK::AFS_PlayerChar_C* p) {
-    char none = 0;
-    Call(p, "FinishTeleport", none);
-    Call(p, "CleanUpTeleportProcess", none);
-    Call(p, "UnlockInputForLoadingOrCutscene", none);
-    Call(p, "SlightDelayEnableInput", none);
-}
-
 void TickPlace(SDK::AFS_PlayerChar_C* p, double now) {
     auto& s = S();
     auto next = [&](Place pl) {
@@ -615,7 +588,7 @@ void TickPlace(SDK::AFS_PlayerChar_C* p, double now) {
         case Place::Settle:   // into the world; the intro of a new character is not for someone joining a running game
             if (p->InIntroCutscene) {
                 char none = 0;
-                Call(p, "SkipIntroCutscene", none);
+                ue::Call(p, "SkipIntroCutscene", none);
                 static double loggedAt = -1e9;
                 if (now - loggedAt > 10.0) {   // it is called every frame until the intro is over
                     loggedAt = now;
@@ -643,7 +616,7 @@ void TickPlace(SDK::AFS_PlayerChar_C* p, double now) {
                 SDK::Params::FS_PlayerChar_C_TeleportToLocation t{};
                 t.Location_Data = static_cast<SDK::UFS_LocationData*>(loc);
                 t.GreenFX = false;
-                if (Call(p, "TeleportToLocation", t)) {
+                if (ue::Call(p, "TeleportToLocation", t)) {
                     QD_INFO(kTag, "joining: travelling to the host's checkpoint {}", s.hostWhere);
                     next(Place::Travel);
                     return;
@@ -656,7 +629,7 @@ void TickPlace(SDK::AFS_PlayerChar_C* p, double now) {
             if (p->Teleporting || p->QuickTeleporting) {
                 if (in > kTeleportStuckSec) {
                     QD_WARN(kTag, "joining: the travel did not end in {:.0f} s, ending it the game's own way", in);
-                    EndTeleport(p);
+                    CharacterEndStuckTeleport(p);
                     next(Place::Arrive);
                 }
                 return;
@@ -677,20 +650,15 @@ void TickPlace(SDK::AFS_PlayerChar_C* p, double now) {
 
 void Tick(float) {
     auto& s = S();
-    const double now = Now();
+    const double now = util::NowSec();
     const bool session = coop::InSession();
     const bool host = coop::IsHost();
     SDK::ACharacter* ch = ue::LocalCharacter();
-    // the main menu is looked for four times a second, not every frame
-    if (ch) {
-        s.title = nullptr;
-    } else if (now >= s.nextTitleCheck) {
-        s.nextTitleCheck = now + 0.25;
-        s.title = FindTitle();
-    } else if (s.title && !ue::IsValid(s.title)) {
-        s.title = nullptr;
+    SDK::UTitleScreenUI_C* title = TitleScreen();   // cached; nullptr in game
+    if (session != s.filesSession) {
+        s.filesSession = session;
+        ForgetSaveFiles();
     }
-    SDK::UTitleScreenUI_C* title = s.title;
 
     if (!session || host) {
         if (s.boot != Boot::None) s.boot = Boot::None;
@@ -755,6 +723,17 @@ void Tick(float) {
 
 }  // namespace
 
+void CharacterEndStuckTeleport(SDK::AFS_PlayerChar_C* p) {
+    if (!p || !ue::IsValid(p)) return;
+    char none = 0;
+    if (p->Teleporting || p->QuickTeleporting) {
+        ue::Call(p, "FinishTeleport", none);
+        ue::Call(p, "CleanUpTeleportProcess", none);
+    }
+    ue::Call(p, "UnlockInputForLoadingOrCutscene", none);
+    ue::Call(p, "SlightDelayEnableInput", none);
+}
+
 void CharacterBoot(bool togetherFresh) {
     auto& s = S();
     if (coop::IsHost() || !coop::InSession()) return;
@@ -764,7 +743,7 @@ void CharacterBoot(bool togetherFresh) {
     s.data.clear();
     s.fromHost = Incoming{};
     s.boot = Boot::Asked;
-    s.askedAt = Now();
+    s.askedAt = util::NowSec();
     s.localVersion = togetherFresh ? 0 : LocalVersion();
     net::MsgCharacter m;
     m.kind = net::CharacterKind::Request;

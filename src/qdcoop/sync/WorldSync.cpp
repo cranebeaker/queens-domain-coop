@@ -4,13 +4,22 @@
 //   SavableActorStates  GUID -> int   chests, doors, levers, lifts, secret walls, barricades, pickups, quest managers
 //   NamedSaveData       name -> int   story counters and flags
 //   SavePointsVisited / UnlockedTeleporters / LastTouchedCheckpoint / SavePointID
-// This module mirrors those between the players. Four times a second it compares the local save with what the
-// session already agreed on ("known") and sends the entries that changed here; received entries are written to the
-// local save through the game's own Blueprint functions and the live actor is told to restore itself from them.
+// This module mirrors those between the players. It compares the local save with what the session already agreed on
+// ("known") and sends the entries that changed here; received entries are written to the local save through the game's
+// own Blueprint functions and the live actor is told to restore itself from them.
+// When it compares: the game writes an actor's state only through SavableActor "Save Data Index to World Save" (key
+// holders, lifts and spawners override it; the hook sees the overrides too), story flags through SaveFunctions
+// SaveNamedData, and loot drops through the pickup's SaveDropData / DeleteDropData. Hooks on those mark the save as
+// changed and the next frame compares. A slow full compare (every few seconds) catches what is written elsewhere
+// (a save loaded or migrated, checkpoints, teleporters, key holders' items). The GUID -> live actor index follows
+// SavableActor BeginPlay / EndPlay instead of scanning every object. Without the Blueprint-to-Blueprint hooks (an exe
+// this mod does not know) the hooks miss most writes, so it falls back to comparing four times a second.
 //
 // Wire: MsgWorldFlags. FlagValue::name is a one-letter kind followed by the key:
 //   g<32 hex>  savable actor state        n<name>  named save data        v<path>  save point visited
 //   t<path>    teleporter unlocked        c<path>  last touched checkpoint (value unused)   s<path>  save point id
+//   i<32 hex><item path>  1.6.25: what a key holder holds (SavableActorItems: trident pedestals, book slots); an
+//               empty path is an empty holder. Sent before the holder's own state (g).
 //   x<32 hex>  a loot drop was picked up (its ItemDrops entry went away): everyone removes it
 //   e<n>:<path> event, not state: Blueprint function kMirrored[n] ran on that level object here; every other machine
 //               runs it on its own copy (cutscenes, activation triggers). Never remembered or resent.
@@ -31,6 +40,7 @@
 #include "SDK/SaveFunctions_classes.hpp"
 #include "SDK/SaveFunctions_parameters.hpp"
 #include "SDK/Elevator_Base_classes.hpp"
+#include "SDK/FS_ItemData_classes.hpp"
 
 #include "qdcoop/sync/WorldSync.h"
 #include "qdcoop/sync/Party.h"
@@ -39,26 +49,38 @@
 #include "qdcoop/core/Hooks.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/sync/Coop.h"
+#include "qdcoop/sync/GameQueries.h"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qd::sync {
 namespace {
 
 constexpr const char* kTag = "worldsync";
-constexpr float  kPollSec = 0.25f;
-constexpr float  kIndexSec = 1.0f;       // how often the GUID -> live actor index is rebuilt
+constexpr float  kPollSec = 0.25f;       // reload check (and, without script hooks, the full compare)
+constexpr float  kSafetySec = 3.0f;      // full compare + re-assert for writes the hooks do not see
+constexpr float  kIndexSec = 1.0f;       // without script hooks: how often the index is rebuilt from GObjects
+constexpr float  kRescanSec = 30.0f;     // with them: in case an actor began play unseen (a cheap insurance)
 constexpr size_t kFlagsPerMsg = 300;     // ~40 bytes each; the reliable channel carries 64 KiB
+
+// The game's own writers, hooked to notice local changes at once (see the top of the file).
+constexpr const char* kFnSaveIndex = "/Game/Blueprints/SaveSystem/SavableActor.SavableActor_C:Save Data Index to World Save";
+constexpr const char* kFnBeginPlay = "/Game/Blueprints/SaveSystem/SavableActor.SavableActor_C:ReceiveBeginPlay";
+constexpr const char* kFnEndPlay = "/Game/Blueprints/SaveSystem/SavableActor.SavableActor_C:ReceiveEndPlay";
+constexpr const char* kFnSaveNamed = "/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:SaveNamedData";
+constexpr const char* kFnSaveDrop = "/Game/Blueprints/ItemPickup_Base.ItemPickup_Base_C:SaveDropData";
+constexpr const char* kFnDeleteDrop = "/Game/Blueprints/ItemPickup_Base.ItemPickup_Base_C:DeleteDropData";
 
 using Guid = std::array<uint32_t, 4>;
 
@@ -68,6 +90,7 @@ struct Snapshot {
     std::set<std::string>          visited, teleporters;
     std::string                    lastCheckpoint, savePoint;
     std::set<Guid>                 drops;   // ItemDrops keys (loot on the ground that the save remembers)
+    std::map<Guid, std::string>    items;   // SavableActorItems: what a key holder holds ("" = nothing)
 };
 
 struct LiveRef { SDK::ASavableActor_C* actor = nullptr; int index = 0; };
@@ -75,13 +98,25 @@ struct LiveRef { SDK::ASavableActor_C* actor = nullptr; int index = 0; };
 struct State {
     bool inited = false;
     gamethread::TickerId ticker = 0;
+    std::vector<hooks::HookId> hookIds;
+    uint64_t tickNo = 0;
     bool     inSession = false;
     bool     haveFull = false;           // client: the host's full state has arrived
     Snapshot known;                      // what the session agrees on (as far as this machine knows)
     SDK::UObject* lastSave = nullptr;    // save object the last poll looked at (a reload replaces it)
     SDK::UWorld*  lastWorld = nullptr;
-    float    pollIn = 0, indexIn = 0;
+    float    pollIn = 0, periodicIn = 0, rescanIn = 0;
+    // the index: savable actors that began play (kept by the BeginPlay / EndPlay hooks) and GUID -> those actors
+    std::unordered_set<SDK::ASavableActor_C*> actors;
+    SDK::UWorld* indexWorld = nullptr;   // world the actor set was last seeded from GObjects for
+    bool     indexDirty = true;          // `live` must be rebuilt from `actors` before use
+    bool     rescanDue = true;           // `actors` must be seeded from GObjects again
+    uint64_t indexBuiltTick = ~0ull;
+    bool     takenCheckDue = false;      // the index changed: a pickup someone already took may have appeared
+    bool     trimDue = false;            // restores ran: trim what they appended to MySaveData
     std::map<Guid, std::vector<LiveRef>> live;
+    bool     localDirty = true;          // a hooked writer ran here: compare at the next tick
+    int      applying = 0;               // inside our own writes: the writer hooks are ours, not the player's
     bool     pending = false;            // a received entry could not be written yet
     std::set<Guid> taken;                // loot drops picked up by anyone this session
     std::set<Guid> dropsSeen;            // ItemDrops keys at the last poll (same save object)
@@ -99,14 +134,37 @@ struct State {
     double fullAt = -1e9;
     double adoptUntil = 0;
     std::unordered_map<const void*, double> replayed;   // objects a received event ran on, and when
+    // Read() caches: asset paths (save points, item data) and story flag names do not change, so they are turned into
+    // text once instead of on every compare
+    std::unordered_map<const SDK::UObject*, std::string> paths;
+    std::unordered_map<uint64_t, std::string> names;
 };
 State& S() {
     static State s;
     return s;
 }
 
+// Our own writes into the save: the writer hooks fire for them too and must not count as local changes.
+struct ApplyScope {
+    ApplyScope() { ++S().applying; }
+    ~ApplyScope() { --S().applying; }
+    ApplyScope(const ApplyScope&) = delete;
+    ApplyScope& operator=(const ApplyScope&) = delete;
+};
+
 // The SDK's TArray keeps its fields protected; same layout.
 struct RawArray { void* data; int32_t num; int32_t max; };
+RawArray* Guids(SDK::ASavableActor_C* a) { return reinterpret_cast<RawArray*>(&a->GUIDs); }
+RawArray* SaveData(SDK::ASavableActor_C* a) { return reinterpret_cast<RawArray*>(&a->MySaveData); }
+
+// A restore run again on a loaded actor (the game's quest refresh after a story counter changes, or ours after a shared
+// change) appends to MySaveData instead of replacing it. Entries past GUIDs have no save slot and are never read by the
+// game; keep the list as a level load leaves it.
+void TrimSaveData(SDK::ASavableActor_C* a) {
+    RawArray* guids = Guids(a);
+    RawArray* data = SaveData(a);
+    if (guids->num >= 0 && data->num > guids->num) data->num = guids->num;
+}
 
 // ------------------------------------------------------------------ keys
 
@@ -135,20 +193,24 @@ bool ParseGuid(const std::string& hex, Guid& out) {
 
 // ------------------------------------------------------------------ game access
 
-SDK::UFS_SaveSlot_C* ActiveSave() {
-    SDK::UWorld* w = ue::World();
-    if (!w || !ue::IsValid(w->OwningGameInstance)) return nullptr;
-    SDK::UGameInstance* gi = w->OwningGameInstance;
-    if (!gi->IsA(SDK::UFS_GameInstanceBase::StaticClass())) return nullptr;
-    auto* base = static_cast<SDK::UFS_GameInstanceBase*>(gi);
-    if (base->bLoadingMap) return nullptr;
-    SDK::UFS_SaveGame* save = base->BaseActiveSave;
-    SDK::UClass* slotCls = SDK::UFS_SaveSlot_C::StaticClass();
-    if (!save || !ue::IsValid(save) || !slotCls || !save->IsA(slotCls)) return nullptr;
-    return static_cast<SDK::UFS_SaveSlot_C*>(save);
+// Path of an asset the save points at (save point, teleporter, held item), "" for none. Cached per object.
+const std::string& PathOf(const SDK::UObject* o) {
+    static const std::string none;
+    if (!o || !ue::IsValid(o)) return none;
+    auto& c = S().paths;
+    if (auto it = c.find(o); it != c.end()) return it->second;
+    if (c.size() > 4096) c.clear();
+    return c.emplace(o, ue::PathName(o)).first->second;
 }
 
-std::string LocPath(const SDK::UFS_LocationData* l) { return l && ue::IsValid(l) ? ue::PathName(l) : std::string(); }
+// A story flag's name as text. FName indexes stay the same for the whole run.
+const std::string& NameText(const SDK::FName& n) {
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(n.ComparisonIndex)) << 32) | n.Number;
+    auto& c = S().names;
+    if (auto it = c.find(key); it != c.end()) return it->second;
+    if (c.size() > 16384) c.clear();
+    return c.emplace(key, ue::ToString(n)).first->second;
+}
 
 SDK::UFS_LocationData* FindLoc(const std::string& path) {
     if (path.empty()) return nullptr;
@@ -176,53 +238,86 @@ Snapshot Read(SDK::UFS_SaveSlot_C* s) {
     Snapshot o;
     for (auto& kv : s->SavableActorStates) o.states[ToGuid(kv.Key())] = kv.Value();
     for (auto& kv : s->NamedSaveData)
-        if (std::string n = ue::ToString(kv.Key()); !PerPlayerNamed(n)) o.named[n] = kv.Value();
+        if (const std::string& n = NameText(kv.Key()); !PerPlayerNamed(n)) o.named[n] = kv.Value();
     for (SDK::UFS_LocationData* l : s->SavePointsVisited)
-        if (auto p = LocPath(l); !p.empty()) o.visited.insert(p);
+        if (const std::string& p = PathOf(l); !p.empty()) o.visited.insert(p);
     for (SDK::UFS_LocationData* l : s->UnlockedTeleporters)
-        if (auto p = LocPath(l); !p.empty()) o.teleporters.insert(p);
+        if (const std::string& p = PathOf(l); !p.empty()) o.teleporters.insert(p);
     for (auto& kv : s->ItemDrops) o.drops.insert(ToGuid(kv.Key()));
-    o.lastCheckpoint = LocPath(s->LastTouchedCheckpoint);
-    o.savePoint = LocPath(s->SavePointID);
+    for (auto& kv : s->SavableActorItems) o.items[ToGuid(kv.Key())] = PathOf(kv.Value());
+    o.lastCheckpoint = PathOf(s->LastTouchedCheckpoint);
+    o.savePoint = PathOf(s->SavePointID);
     return o;
+}
+
+// Savable actors of the current world, by a scan of every object. Seeds the actor set (after a world change, or
+// periodically when the BeginPlay hook cannot be trusted).
+void SeedActors(SDK::UWorld* w, SDK::UClass* cls) {
+    auto& s = S();
+    s.actors.clear();
+    auto& objs = SDK::UObject::GObjects;
+    for (int i = 0; i < objs->Num(); ++i) {
+        SDK::UObject* o = objs->GetByIndex(i);
+        if (!o || o->IsDefaultObject() || !o->IsA(cls)) continue;
+        s.actors.insert(static_cast<SDK::ASavableActor_C*>(o));
+    }
+    s.indexWorld = w;
+    s.rescanDue = false;
 }
 
 // GUID -> loaded actors that own it. Actors of streamed-out sublevels are not in the world's levels.
 void RebuildIndex() {
     auto& s = S();
     s.live.clear();
+    s.indexDirty = false;
+    s.indexBuiltTick = s.tickNo;
+    s.takenCheckDue = true;
     SDK::UWorld* w = ue::World();
     SDK::UClass* cls = SDK::ASavableActor_C::StaticClass();
     if (!w || !cls) return;
-    auto& objs = SDK::UObject::GObjects;
-    for (int i = 0; i < objs->Num(); ++i) {
-        SDK::UObject* o = objs->GetByIndex(i);
-        if (!o || o->IsDefaultObject() || !o->IsA(cls)) continue;
-        auto* a = static_cast<SDK::ASavableActor_C*>(o);
+    if (s.rescanDue || w != s.indexWorld) SeedActors(w, cls);
+    for (auto it = s.actors.begin(); it != s.actors.end();) {
+        SDK::ASavableActor_C* a = *it;
+        if (!ue::IsValid(a)) {
+            it = s.actors.erase(it);
+            continue;
+        }
+        ++it;
         if (a->bActorIsBeingDestroyed || !a->RootComponent) continue;
         SDK::UObject* outer = a->Outer;
         if (!outer || !outer->IsA(SDK::ULevel::StaticClass()) || static_cast<SDK::ULevel*>(outer)->OwningWorld != w) continue;
         int idx = 0;
         for (const SDK::FGuid& g : a->GUIDs) s.live[ToGuid(g)].push_back({a, idx++});
-        // A restore run again on a loaded actor (the game's quest refresh after a story counter changes, or ours
-        // after a shared change) appends to MySaveData instead of replacing it. Entries past GUIDs have no save slot
-        // and are never read by the game; keep the list as a level load leaves it.
-        auto* guids = reinterpret_cast<RawArray*>(&a->GUIDs);
-        auto* data = reinterpret_cast<RawArray*>(&a->MySaveData);
-        if (guids->num > 0 && data->num > guids->num) data->num = guids->num;
+        TrimSaveData(a);
     }
+}
+
+// The index as it is now: rebuilt when actors came or went since the last use.
+void EnsureIndex() {
+    if (S().indexDirty || S().rescanDue) RebuildIndex();
+}
+
+// A Blueprint function resolved once per class. FindFunction returns the most-derived override (Josami's spawner has
+// its own RestoreFromSave), so one cached function for every class ran one class's code on another's actors.
+using FunctionCache = std::unordered_map<const SDK::UClass*, SDK::UFunction*>;
+SDK::UFunction* ClassFunction(FunctionCache& cache, SDK::UObject* o, const char* name, const char* alt = nullptr) {
+    if (auto it = cache.find(o->Class); it != cache.end() && ue::IsValid(it->second)) return it->second;
+    SDK::UFunction* fn = ue::FindFunction(o, name);
+    if (!fn && alt) fn = ue::FindFunction(o, alt);
+    cache[o->Class] = fn;
+    return fn;
 }
 
 // The game's own writer: SavableActor.Save_Data_Index_to_World_Save(Index, Data) stores Data under GUIDs[Index] in the
 // active save and in the actor's MySaveData.
 bool CallSaveIndex(SDK::ASavableActor_C* a, int index, int32_t value) {
-    static SDK::UFunction* fn = nullptr;
-    if (!ue::IsValid(fn)) fn = ue::FindFunction(a, "Save Data Index to World Save");
-    if (!fn) fn = ue::FindFunction(a, "Save_Data_Index_to_World_Save");
+    static FunctionCache cache;
+    SDK::UFunction* fn = ClassFunction(cache, a, "Save Data Index to World Save", "Save_Data_Index_to_World_Save");
     if (!fn) return false;
     SDK::Params::SavableActor_C_Save_Data_Index_to_World_Save p{};
     p.Index_0 = index;
     p.Data = value;
+    ApplyScope scope;
     ue::CallFunction(a, fn, &p);
     return true;
 }
@@ -231,15 +326,121 @@ bool CallSaveIndex(SDK::ASavableActor_C* a, int index, int32_t value) {
 // "Restore State From Save Data" with a fresh array. (Handing it MySaveData itself made it append to the array it was
 // reading: the client's chest ended up with two entries.) MySaveData never has more entries than GUIDs.
 void CallRestore(SDK::ASavableActor_C* a) {
-    static SDK::UFunction* fn = nullptr;
-    if (!ue::IsValid(fn)) fn = ue::FindFunction(a, "RestoreFromSave");
-    if (fn) {
+    static FunctionCache cache;
+    if (SDK::UFunction* fn = ClassFunction(cache, a, "RestoreFromSave")) {
         alignas(16) uint8_t parms[64] = {};
+        ApplyScope scope;
         ue::CallFunction(a, fn, parms);
     }
-    auto* guids = reinterpret_cast<RawArray*>(&a->GUIDs);
-    auto* data = reinterpret_cast<RawArray*>(&a->MySaveData);
-    if (data->num > guids->num && guids->num >= 0) data->num = guids->num;
+    TrimSaveData(a);
+}
+
+// Runs `write` on a loaded actor while its first GUID is `g` (an actor whose owner is not loaded here is written
+// through any loaded one: the game's writers only exist on actors). GUIDs[0] and MySaveData[0] are put back afterwards.
+template <class Fn>
+bool WithBorrowedGuid(SDK::ASavableActor_C* a, const Guid& g, Fn&& write) {
+    RawArray* guids = Guids(a);
+    if (guids->num < 1) return false;
+    const SDK::FGuid keepGuid = static_cast<SDK::FGuid*>(guids->data)[0];
+    RawArray* data = SaveData(a);
+    const bool hadState = data->num >= 1;
+    const SDK::FSavableActorState keepState = hadState ? static_cast<SDK::FSavableActorState*>(data->data)[0] : SDK::FSavableActorState{};
+    static_cast<SDK::FGuid*>(guids->data)[0] = FromGuid(g);
+    const bool ok = write();
+    // the writer may have grown the arrays: read them again
+    guids = Guids(a);
+    if (guids->num >= 1) static_cast<SDK::FGuid*>(guids->data)[0] = keepGuid;
+    data = SaveData(a);
+    if (hadState && data->num >= 1) static_cast<SDK::FSavableActorState*>(data->data)[0] = keepState;
+    return ok;
+}
+
+// The first loaded actor (index 0 of its GUIDs) that `accept` takes, or nullptr.
+template <class Pred>
+SDK::ASavableActor_C* AnyLoaded(Pred&& accept) {
+    for (auto& [guid, refs] : S().live)
+        for (const LiveRef& r : refs)
+            if (r.index == 0 && ue::IsValid(r.actor) && accept(r.actor)) return r.actor;
+    return nullptr;
+}
+
+// ------------------------------------------------------------------ key holders
+// A savable actor that holds an item: its class has an object variable ContainedKey (AQR_KeyRecepticle_BP, the
+// library's book slots, the memento altar). Its own "Save Data Index to World Save" also writes
+// SavableActorItems[GUID] = ContainedKey, and its restore reads it back. Offset of ContainedKey, or -1.
+int ContainedKeyOffset(SDK::UClass* cls) {
+    static std::unordered_map<const SDK::UClass*, int> cache;
+    if (!cls) return -1;
+    if (auto it = cache.find(cls); it != cache.end()) return it->second;
+    int off = -1;
+    for (SDK::UStruct* st = cls; st && off < 0; st = st->SuperStruct)
+        for (SDK::FField* f = st->ChildProperties; f; f = f->Next)
+            if (f->ClassPrivate && ue::ToString(f->ClassPrivate->Name) == "ObjectProperty" && ue::ToString(f->Name) == "ContainedKey") {
+                off = static_cast<SDK::FProperty*>(f)->Offset;
+                break;
+            }
+    cache[cls] = off;
+    return off;
+}
+SDK::UObject*& ContainedKey(SDK::ASavableActor_C* a, int off) {
+    return *reinterpret_cast<SDK::UObject**>(reinterpret_cast<uint8_t*>(a) + off);
+}
+
+// The holder's own writer stores what it holds only while it holds something: an emptied holder kept its old item in
+// the save, and its restore put it back (and it was sent back to everyone). The entry is overwritten here.
+void SetSavedItem(SDK::UFS_SaveSlot_C* save, const Guid& g, SDK::UObject* item) {
+    if (!save) return;
+    for (auto& kv : save->SavableActorItems)
+        if (ToGuid(kv.Key()) == g) kv.Value() = static_cast<SDK::UFS_ItemData_C*>(item);
+}
+
+// Writes what a key holder holds into the local save and shows it on the loaded holder. Never through the holder's
+// RemoveKey / TryUseKey: those take the item from or give it to this player's inventory (the player who did it has
+// already got or given theirs, and that travels as a shared pickup / a used key). False = try again later.
+bool ApplyHeld(SDK::UFS_SaveSlot_C* save, const Guid& g, const std::string& path) {
+    auto& s = S();
+    SDK::UObject* item = nullptr;
+    if (!path.empty()) {
+        item = ue::LoadObject(path);
+        if (!item || !item->IsA(SDK::UFS_ItemData_C::StaticClass())) {
+            QD_WARN(kTag, "held item {} not found", path);
+            return true;
+        }
+    }
+    // a holder's state is "holds something" (1) or not (0), as its own insert and removal write it: the state entry
+    // (g) that follows says the same
+    const int32_t value = item ? 1 : 0;
+    if (auto it = s.live.find(g); it != s.live.end()) {
+        // every loaded copy: a second one still holding the old item writes it back with the next state it saves
+        bool any = false;
+        for (const LiveRef& r : it->second) {
+            if (r.index != 0 || !ue::IsValid(r.actor)) continue;
+            const int off = ContainedKeyOffset(r.actor->Class);
+            if (off < 0) continue;
+            any = true;
+            SDK::UObject*& held = ContainedKey(r.actor, off);
+            if (held == item) continue;
+            held = item;
+            if (!CallSaveIndex(r.actor, 0, value)) return false;
+            SetSavedItem(save, g, item);
+            CallRestore(r.actor);
+            QD_INFO(kTag, "{} now holds {}", ue::Name(r.actor), path.empty() ? std::string("nothing") : path);
+        }
+        if (any) return true;
+    }
+    // the holder is not loaded here: a loaded holder of any kind writes the entry under this GUID (its writer stores
+    // its own ContainedKey, so that is swapped for the moment too)
+    SDK::ASavableActor_C* via = AnyLoaded([](SDK::ASavableActor_C* a) {
+        return ContainedKeyOffset(a->Class) >= 0 && Guids(a)->num >= 1 && SaveData(a)->num >= 1;
+    });
+    if (!via) return false;
+    SDK::UObject*& held = ContainedKey(via, ContainedKeyOffset(via->Class));
+    SDK::UObject* keepHeld = held;
+    held = item;
+    const bool ok = WithBorrowedGuid(via, g, [&] { return CallSaveIndex(via, 0, value); });
+    if (ok) SetSavedItem(save, g, item);
+    held = keepHeld;
+    return ok;
 }
 
 // Writes one savable state into the local save and shows it on the loaded actor(s). False = try again later.
@@ -250,13 +451,13 @@ bool ApplyState(const Guid& g, int32_t value) {
         bool ok = false;
         for (const LiveRef& r : it->second) {
             if (!ue::IsValid(r.actor)) continue;
-            auto* raw = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
+            RawArray* raw = SaveData(r.actor);
             const bool had = r.index < raw->num;
             SDK::FSavableActorState before{};
             if (had) before = static_cast<SDK::FSavableActorState*>(raw->data)[r.index];
             if (!CallSaveIndex(r.actor, r.index, value)) continue;
             ok = true;
-            raw = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
+            raw = SaveData(r.actor);
             if (r.index < raw->num) {
                 auto& slot = static_cast<SDK::FSavableActorState*>(raw->data)[r.index];
                 slot.IsSet_1_52B3D8FF4C3CC8B0DAAD90BE9BA2A2B7 = true;
@@ -280,40 +481,24 @@ bool ApplyState(const Guid& g, int32_t value) {
         if (ok) return true;
     }
     // The owner is not loaded here: borrow any loaded savable actor to run the game's writer under this GUID.
-    for (auto& [guid, refs] : s.live) {
-        for (const LiveRef& r : refs) {
-            if (r.index != 0 || !ue::IsValid(r.actor)) continue;
-            auto* guids = reinterpret_cast<RawArray*>(&r.actor->GUIDs);
-            auto* data = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
-            if (guids->num < 1 || data->num < 1) continue;
-            SDK::FGuid& g0 = static_cast<SDK::FGuid*>(guids->data)[0];
-            const SDK::FGuid keepGuid = g0;
-            const SDK::FSavableActorState keepState = static_cast<SDK::FSavableActorState*>(data->data)[0];
-            g0 = FromGuid(g);
-            const bool ok = CallSaveIndex(r.actor, 0, value);
-            static_cast<SDK::FGuid*>(reinterpret_cast<RawArray*>(&r.actor->GUIDs)->data)[0] = keepGuid;
-            data = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
-            if (data->num >= 1) static_cast<SDK::FSavableActorState*>(data->data)[0] = keepState;
-            if (ok) return true;
-        }
-    }
-    return false;
+    // 1.6.25: never a key holder: its writer also stores what it holds under the borrowed GUID
+    SDK::ASavableActor_C* via = AnyLoaded([](SDK::ASavableActor_C* a) {
+        return ContainedKeyOffset(a->Class) < 0 && Guids(a)->num >= 1 && SaveData(a)->num >= 1;
+    });
+    return via && WithBorrowedGuid(via, g, [&] { return CallSaveIndex(via, 0, value); });
 }
 
 bool ApplyNamed(const std::string& name, int32_t value) {
-    SDK::UObject* cdo = SDK::USaveFunctions_C::GetDefaultObj();
+    SDK::UObject* cdo = SaveFunctions();
     SDK::UWorld* w = ue::World();
     if (!cdo || !w) return false;
-    static SDK::UFunction* fn = nullptr;
-    if (!ue::IsValid(fn)) fn = ue::FindFunction(cdo, "SaveNamedData");
-    if (!fn) return false;
     SDK::Params::SaveFunctions_C_SaveNamedData p{};
     p.Name_0 = ue::MakeName(name);
     p.Data = value;
     p.RefreshQuestStates = true;
     p.__WorldContext = w;
-    ue::CallFunction(cdo, fn, &p);
-    return true;
+    ApplyScope scope;
+    return ue::Call(cdo, "SaveNamedData", p);
 }
 
 // Appends to a TArray<UFS_LocationData*> of the save. Growing needs memory from the engine's allocator, so the new
@@ -349,57 +534,66 @@ bool AppendLoc(SDK::TArray<SDK::UFS_LocationData*>& arr, SDK::UFS_LocationData* 
     return true;
 }
 
-bool CallNoParams(SDK::UObject* o, const char* fn) {
-    SDK::UFunction* f = ue::FindFunction(o, fn);
-    if (!f) return false;
-    alignas(16) uint8_t parms[64] = {};
-    ue::CallFunction(o, f, parms);
-    return true;
+bool IsPickup(SDK::ASavableActor_C* a) {
+    SDK::UClass* pick = SDK::AItemPickup_Base_C::StaticClass();
+    return pick && a->IsA(pick);
+}
+
+// A pickup someone else took: it forgets its save entry and goes away. The local player picking it up right now keeps
+// it until the animation ends (it goes away by itself then; destroying it first leaves the player with no controls).
+void RemovePickup(SDK::ASavableActor_C* a) {
+    ApplyScope scope;
+    ue::CallNoParams(a, "DeleteDropData");
+    if (!PartyPickingUp(a)) a->K2_DestroyActor();
 }
 
 // A loot drop someone picked up: the loaded pickup with that GUID forgets its save entry and goes away. Not loaded
 // here: any loaded pickup runs the game's DeleteDropData under that GUID, so the save forgets it too.
 bool ApplyTaken(SDK::UFS_SaveSlot_C* save, const Guid& g) {
     auto& s = S();
-    SDK::UClass* pick = SDK::AItemPickup_Base_C::StaticClass();
     bool inSave = false;
     for (auto& kv : save->ItemDrops)
         if (ToGuid(kv.Key()) == g) inSave = true;
     bool removed = false;
     if (auto it = s.live.find(g); it != s.live.end()) {
         for (const LiveRef& r : it->second) {
-            if (r.index != 0 || !ue::IsValid(r.actor) || !pick || !r.actor->IsA(pick)) continue;
-            CallNoParams(r.actor, "DeleteDropData");
-            // the local player is picking this one up right now: it goes away by itself when its animation ends
-            // (destroying it first leaves the player with no controls)
-            if (!PartyPickingUp(r.actor)) r.actor->K2_DestroyActor();
+            if (r.index != 0 || !ue::IsValid(r.actor) || !IsPickup(r.actor)) continue;
+            RemovePickup(r.actor);
             removed = true;
         }
         if (removed) s.live.erase(it);
     }
-    if (!removed && inSave && pick) {
-        for (auto& [guid, refs] : s.live) {
-            for (const LiveRef& r : refs) {
-                if (r.index != 0 || !ue::IsValid(r.actor) || !r.actor->IsA(pick)) continue;
-                auto* guids = reinterpret_cast<RawArray*>(&r.actor->GUIDs);
-                if (guids->num < 1) continue;
-                SDK::FGuid& g0 = static_cast<SDK::FGuid*>(guids->data)[0];
-                const SDK::FGuid keep = g0;
-                g0 = FromGuid(g);
-                CallNoParams(r.actor, "DeleteDropData");
-                static_cast<SDK::FGuid*>(reinterpret_cast<RawArray*>(&r.actor->GUIDs)->data)[0] = keep;
-                return true;
-            }
-        }
-        return false;   // nothing loaded to run it through: Reassert tries again
+    if (!removed && inSave) {
+        SDK::ASavableActor_C* via = AnyLoaded([](SDK::ASavableActor_C* a) { return IsPickup(a) && Guids(a)->num >= 1; });
+        if (!via) return false;   // nothing loaded to run it through: Reassert tries again
+        WithBorrowedGuid(via, g, [&] {
+            ApplyScope scope;
+            return ue::CallNoParams(via, "DeleteDropData");
+        });
     }
     return true;
+}
+
+// 1.6.11: a pickup someone already took is gone here too, also one that was not in the index when its "taken" arrived
+// (a drop a few seconds old stayed on the ground, and picking it up again doubled it)
+void RemoveTakenPickups() {
+    auto& s = S();
+    for (const Guid& g : s.taken) {
+        auto it = s.live.find(g);
+        if (it == s.live.end()) continue;
+        for (const LiveRef& r : it->second) {
+            if (r.index != 0 || !ue::IsValid(r.actor) || !IsPickup(r.actor) || PartyPickingUp(r.actor)) continue;
+            QD_INFO(kTag, "{} was already picked up by someone: removed", ue::Name(r.actor));
+            RemovePickup(r.actor);
+        }
+    }
 }
 
 // Applies one received entry. False = could not be written yet (nothing loaded to write through).
 bool ApplyEntry(SDK::UFS_SaveSlot_C* save, const std::string& name, int32_t value) {
     if (name.size() < 2) return true;
     const std::string key = name.substr(1);
+    ApplyScope scope;
     switch (name[0]) {
         case 'g': {
             Guid g{};
@@ -407,6 +601,11 @@ bool ApplyEntry(SDK::UFS_SaveSlot_C* save, const std::string& name, int32_t valu
             return ApplyState(g, value);
         }
         case 'n': return PerPlayerNamed(key) || ApplyNamed(key, value);
+        case 'i': {
+            Guid g{};
+            if (key.size() < 32 || !ParseGuid(key.substr(0, 32), g)) return true;
+            return ApplyHeld(save, g, key.substr(32));
+        }
         case 'x': {
             Guid g{};
             if (!ParseGuid(key, g)) return true;
@@ -444,13 +643,11 @@ std::string FunctionName(const char* path) {
     return c ? std::string(c + 1) : std::string(path);
 }
 
-double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-
 void QueueEvent(size_t index, SDK::UObject* obj) {
     auto& s = S();
     if (s.replaying || !coop::InSession() || !obj || !ue::IsValid(obj)) return;
     // while a save loads (death, joining) the game re-runs triggers to restore them: that is not a player's action
-    if (NowSec() < s.quietUntil || !ActiveSave() || !ue::LocalCharacter()) return;
+    if (util::NowSec() < s.quietUntil || !ActiveSave() || !ue::LocalCharacter()) return;
     const std::string path = ue::PathName(obj);
     if (path.empty() || path.size() > 400) return;
     s.eventsOut.push_back("e" + std::to_string(index) + ":" + path);
@@ -473,7 +670,7 @@ void RunEvent(const std::string& key) {
     if (!fn) return;
     alignas(16) uint8_t parms[512] = {};   // DoTrigger has none; BeginCutscene's "Ended" delegate stays unbound
     s.replaying = true;
-    s.replayed[obj] = NowSec();
+    s.replayed[obj] = util::NowSec();
     ue::CallFunction(obj, fn, parms);
     s.replaying = false;
     QD_INFO(kTag, "ran {} on {}", FunctionName(kMirrored[index]), path);
@@ -482,6 +679,13 @@ void RunEvent(const std::string& key) {
 // ------------------------------------------------------------------ diff / send
 
 void Flags(const Snapshot& from, const Snapshot* minus, std::vector<net::FlagValue>& out) {
+    for (auto& [g, p] : from.items) {   // before the states: a holder's state restores with what it holds
+        if (minus) {
+            auto it = minus->items.find(g);
+            if (it != minus->items.end() && it->second == p) continue;
+        }
+        out.push_back({GuidKey(g, 'i') + p, 0});
+    }
     for (auto& [g, v] : from.states) {
         if (minus) {
             auto it = minus->states.find(g);
@@ -512,6 +716,7 @@ void Remember(Snapshot& k, const std::string& name, int32_t value) {
     switch (name[0]) {
         case 'g': { Guid g{}; if (ParseGuid(key, g)) k.states[g] = value; break; }
         case 'n': k.named[key] = value; break;
+        case 'i': { Guid g{}; if (key.size() >= 32 && ParseGuid(key.substr(0, 32), g)) k.items[g] = key.substr(32); break; }
         case 'v': k.visited.insert(key); break;
         case 't': k.teleporters.insert(key); break;
         case 'c': k.lastCheckpoint = key; break;
@@ -521,22 +726,37 @@ void Remember(Snapshot& k, const std::string& name, int32_t value) {
     }
 }
 
-template <class SendFn>
-void SendChunks(const std::vector<net::FlagValue>& flags, bool full, SendFn&& send) {
+constexpr const char* kRequestMarker = "q!";   // a client asks for the whole world again
+constexpr const char* kResetMarker = "r!";   // first entry of a full state: replace, do not merge
+constexpr double kWipeWaitSec = 40.0;
+constexpr double kAdoptSec = 6.0;               // see adoptUntil
+constexpr double kAdoptAfterReloadSec = 90.0;          // a client waits this long for the host's save after a game over
+
+// The whole shared world as entries: everything known plus the pickups already taken. reset: the receiver replaces its
+// shared world with this one (game over) instead of merging.
+std::vector<net::FlagValue> FullState(bool reset) {
+    auto& s = S();
+    std::vector<net::FlagValue> all;
+    if (reset) all.push_back({kResetMarker, 0});
+    Flags(s.known, nullptr, all);
+    for (const Guid& g : s.taken) all.push_back({GuidKey(g, 'x'), 0});
+    return all;
+}
+
+// Sends entries in chunks: to one slot, or (kEveryone) to everyone (a client: to the host).
+constexpr int kEveryone = -1;
+void SendChunks(const std::vector<net::FlagValue>& flags, bool full, int toSlot) {
     size_t i = 0;
     do {
         net::MsgWorldFlags m;
         m.full = full && i == 0;
         const size_t end = (std::min)(flags.size(), i + kFlagsPerMsg);
         m.flags.assign(flags.begin() + i, flags.begin() + end);
-        send(net::Encode(m));
+        const auto bytes = net::Encode(m);
+        if (toSlot == kEveryone) coop::Broadcast(net::Channel::Reliable, bytes);
+        else coop::SendToSlot(static_cast<uint8_t>(toSlot), net::Channel::Reliable, bytes);
         i = end;
     } while (i < flags.size());
-}
-
-void RelayExcept(uint8_t exceptSlot, const std::vector<uint8_t>& bytes) {
-    for (const coop::Member& m : coop::Members())
-        if (m.present && !m.isLocal && m.slot != exceptSlot) coop::SendToSlot(m.slot, net::Channel::Reliable, bytes);
 }
 
 // Entries of `known` that the local save does not show (yet): received while nothing could write them, or lost when
@@ -553,6 +773,7 @@ void Reassert(SDK::UFS_SaveSlot_C* save, const Snapshot& cur, bool onlyMissing) 
             Guid g{};
             if (f.name[0] == 'g' && ParseGuid(key, g) && cur.states.count(g)) continue;
             if (f.name[0] == 'n' && cur.named.count(key)) continue;
+            if (f.name[0] == 'i' && key.size() >= 32 && ParseGuid(key.substr(0, 32), g) && cur.items.count(g)) continue;
             if (f.name[0] == 'c' || f.name[0] == 's') continue;
         }
         if (ApplyEntry(save, f.name, f.value)) ++applied;
@@ -563,16 +784,13 @@ void Reassert(SDK::UFS_SaveSlot_C* save, const Snapshot& cur, bool onlyMissing) 
             if (auto it = s.live.find(g); it != s.live.end() && !it->second.empty()) here = true;
         if (here && ApplyTaken(save, g)) ++applied;
     }
-    if (applied) QD_INFO(kTag, "re-applied {} shared entries to the local save", applied);
+    if (applied) {
+        s.trimDue = true;
+        QD_INFO(kTag, "re-applied {} shared entries to the local save", applied);
+    }
 }
 
 bool SyncSessionFlag();
-
-constexpr const char* kRequestMarker = "q!";   // a client asks for the whole world again
-constexpr const char* kResetMarker = "r!";   // first entry of a full state: replace, do not merge
-constexpr double kWipeWaitSec = 40.0;
-constexpr double kAdoptSec = 6.0;               // see adoptUntil
-constexpr double kAdoptAfterReloadSec = 90.0;          // a client waits this long for the host's save after a game over
 
 void OnWorldFlags(uint8_t fromSlot, const uint8_t* data, size_t size) {
     auto& s = S();
@@ -582,20 +800,23 @@ void OnWorldFlags(uint8_t fromSlot, const uint8_t* data, size_t size) {
     SyncSessionFlag();
     const bool host = coop::IsHost();
     if (host && !m.flags.empty() && m.flags.front().name == kRequestMarker) {   // a client asks for everything again
-        std::vector<net::FlagValue> all;
-        Flags(s.known, nullptr, all);
-        for (const Guid& g : s.taken) all.push_back({GuidKey(g, 'x'), 0});
-        SendChunks(all, true, [fromSlot](const std::vector<uint8_t>& b) { coop::SendToSlot(fromSlot, net::Channel::Reliable, b); });
+        const auto all = FullState(false);
+        SendChunks(all, true, fromSlot);
         QD_INFO(kTag, "slot {} asked for the whole world: sent {} entries", fromSlot, all.size());
         return;
     }
     if (m.full && !host) {
         s.haveFull = true;
-        s.fullAt = NowSec();
-        s.adoptUntil = NowSec() + kAdoptSec;
+        s.fullAt = util::NowSec();
+        s.adoptUntil = util::NowSec() + kAdoptSec;
+        s.localDirty = true;   // compare at once: what this save holds beyond the host's world is kept, not sent
     }
     SDK::UFS_SaveSlot_C* save = ActiveSave();
-    if (save) RebuildIndex();
+    if (save) {
+        // without the BeginPlay hook the index is only as fresh as its last scan: once per frame at most
+        if (!hooks::ScriptHooksComplete() && s.indexBuiltTick != s.tickNo) s.rescanDue = true;
+        EnsureIndex();
+    }
     int applied = 0;
     if (!host && !m.flags.empty() && m.flags.front().name == kResetMarker) {
         s.known = Snapshot{};
@@ -613,8 +834,8 @@ void OnWorldFlags(uint8_t fromSlot, const uint8_t* data, size_t size) {
         if (save && ApplyEntry(save, f.name, f.value)) ++applied;
         else s.pending = true;
     }
-    if (save && applied) RebuildIndex();   // trims what the restores appended
-    if (host) RelayExcept(fromSlot, net::Encode(m));
+    if (save && applied) s.trimDue = true;   // trims what the restores appended (the ticker, once per frame)
+    if (host) coop::RelayExcept(fromSlot, net::Channel::Reliable, net::Encode(m));
     QD_INFO(kTag, "{} entries from slot {}{} ({} applied)", m.flags.size(), fromSlot, m.full ? " (full state)" : "", applied);
 }
 
@@ -632,6 +853,8 @@ bool SyncSessionFlag() {
         s.taken.clear();
         s.dropsSeen.clear();
         s.pollIn = 0;
+        s.periodicIn = 0;
+        s.localDirty = true;
         if (in) QD_INFO(kTag, "session started as {}", coop::IsHost() ? "host" : "client");
     }
     return in;
@@ -639,6 +862,7 @@ bool SyncSessionFlag() {
 
 void Tick(float dt) {
     auto& s = S();
+    ++s.tickNo;
     if (!SyncSessionFlag()) {
         s.eventsOut.clear();
         return;
@@ -647,7 +871,7 @@ void Tick(float dt) {
         std::vector<net::FlagValue> ev;
         for (auto& e : s.eventsOut) ev.push_back({e, 0});
         s.eventsOut.clear();
-        SendChunks(ev, false, [](const std::vector<uint8_t>& b) { coop::Broadcast(net::Channel::Reliable, b); });
+        SendChunks(ev, false, kEveryone);
         QD_INFO(kTag, "sent {} event(s), first {}", ev.size(), ev.front().name);
     }
     if (!s.heldRestores.empty()) {
@@ -660,51 +884,68 @@ void Tick(float dt) {
             return true;
         });
     }
+    if (s.trimDue) {
+        s.trimDue = false;
+        for (auto& [g, refs] : s.live)
+            for (const LiveRef& r : refs)
+                if (ue::IsValid(r.actor)) TrimSaveData(r.actor);
+    }
     s.pollIn -= dt;
-    s.indexIn -= dt;
-    if (s.pollIn > 0) return;
-    s.pollIn = kPollSec;
+    s.periodicIn -= dt;
+    s.rescanIn -= dt;
+    // a hooked writer ran: compare now; otherwise only look at the save four times a second
+    if (!s.localDirty && s.pollIn > 0) return;
+    const bool cadence = s.pollIn <= 0;
+    if (cadence) s.pollIn = kPollSec;
+    const bool hooked = hooks::ScriptHooksComplete();
 
     SDK::UFS_SaveSlot_C* save = ActiveSave();
-    if (!save || !ue::LocalCharacter()) return;
+    if (!save || !ue::LocalCharacter()) {
+        s.localDirty = false;
+        return;
+    }
     const bool host = coop::IsHost();
     SDK::UWorld* world = ue::World();
     const bool reloaded = save != s.lastSave || world != s.lastWorld;
-    if (reloaded) s.quietUntil = NowSec() + 5.0;
-    // a client's reload soon after the host's world arrived (a game over) brings back its own file: adopt again
-    if (reloaded && !host && NowSec() - s.fullAt < kAdoptAfterReloadSec) s.adoptUntil = NowSec() + kAdoptSec;
-    const bool reindexed = s.indexIn <= 0 || reloaded;
-    if (reindexed) {
-        s.indexIn = kIndexSec;
-        RebuildIndex();
-        // 1.6.11: a pickup someone already took is gone here too, also one that was not in the index when its
-        // "taken" arrived (a drop a few seconds old stayed on the ground, and picking it up again doubled it)
-        if (!s.taken.empty()) {
-            SDK::UClass* pick = SDK::AItemPickup_Base_C::StaticClass();
-            for (const Guid& g : s.taken) {
-                auto it = s.live.find(g);
-                if (it == s.live.end()) continue;
-                for (const LiveRef& r : it->second) {
-                    if (r.index != 0 || !ue::IsValid(r.actor) || !pick || !r.actor->IsA(pick) || PartyPickingUp(r.actor)) continue;
-                    QD_INFO(kTag, "{} was already picked up by someone: removed", ue::Name(r.actor));
-                    CallNoParams(r.actor, "DeleteDropData");
-                    r.actor->K2_DestroyActor();
-                }
-            }
+    if (reloaded) {
+        s.quietUntil = util::NowSec() + 5.0;
+        if (world != s.lastWorld) s.paths.clear();
+    }
+    // a client's reload soon after the host's world arrived (a game over) brings back its own file: adopt again. Only
+    // a reload from the file (a new save object) or a party wipe: a rest at a checkpoint reloads the level with the
+    // same save, and adopting then kept the client's new checkpoint from the host (lab: client_checkpoint).
+    if (reloaded && !host && (save != s.lastSave || s.wiped) && util::NowSec() - s.fullAt < kAdoptAfterReloadSec)
+        s.adoptUntil = util::NowSec() + kAdoptSec;
+    // the safety net: the hooks do not see every writer (and GUIDs set after BeginPlay need a fresh index)
+    const bool periodic = reloaded || s.periodicIn <= 0;
+    if (periodic) {
+        s.periodicIn = hooked ? kSafetySec : kIndexSec;
+        s.indexDirty = true;
+        if (reloaded || !hooked || s.rescanIn <= 0) {
+            s.rescanDue = true;
+            s.rescanIn = kRescanSec;
         }
     }
+    if (cadence || periodic) EnsureIndex();
+    if (s.takenCheckDue) {
+        s.takenCheckDue = false;
+        if (!s.taken.empty()) RemoveTakenPickups();
+    }
+    // with the hooks a full read of the save is only needed when something can have changed
+    const bool changed = s.localDirty || periodic || s.pending || !hooked;
+    s.localDirty = false;
+    if (!changed) return;
     Snapshot cur = Read(save);
 
-    if (s.wiped && NowSec() - s.wipedAt > kWipeWaitSec) s.wiped = false;
+    if (s.wiped && util::NowSec() - s.wipedAt > kWipeWaitSec) s.wiped = false;
     if (host && reloaded && s.wiped && s.lastSave != nullptr) {
         // game over: the reloaded save is the world again (a chest looted since the save is closed again)
         s.wiped = false;
         s.known = cur;
         s.taken.clear();
         s.dropsSeen = cur.drops;
-        std::vector<net::FlagValue> all{{kResetMarker, 0}};
-        Flags(s.known, nullptr, all);
-        SendChunks(all, true, [](const std::vector<uint8_t>& b) { coop::Broadcast(net::Channel::Reliable, b); });
+        const auto all = FullState(true);
+        SendChunks(all, true, kEveryone);
         QD_INFO(kTag, "game over: the reloaded save is the world for everyone ({} entries)", all.size());
         s.lastSave = save;
         s.lastWorld = world;
@@ -721,12 +962,12 @@ void Tick(float dt) {
     if (host && s.lastSave == nullptr) {
         s.known = cur;   // the host's world is the session's starting point
         // a new round (or the session's first look): everyone gets this world in full
-        std::vector<net::FlagValue> all;
-        Flags(s.known, nullptr, all);
-        SendChunks(all, true, [](const std::vector<uint8_t>& b) { coop::Broadcast(net::Channel::Reliable, b); });
+        const auto all = FullState(false);
+        SendChunks(all, true, kEveryone);
         QD_INFO(kTag, "sent the full world state ({} entries) to everyone", all.size());
-    } else if (reloaded || s.pending || reindexed) {
+    } else if (reloaded || s.pending || periodic) {
         // new save object (death reload), entries that arrived while nothing could write them, or a periodic check
+        EnsureIndex();
         Reassert(save, cur, !(reloaded || s.pending));
         s.pending = false;
         cur = Read(save);
@@ -738,27 +979,27 @@ void Tick(float dt) {
         return;
     }
 
-    std::vector<net::FlagValue> changed;
-    Flags(cur, &s.known, changed);
+    std::vector<net::FlagValue> diff;
+    Flags(cur, &s.known, diff);
     // a drop whose save entry went away while the save stayed the same object was picked up here
     if (!reloaded)
         for (const Guid& g : s.dropsSeen)
             if (!cur.drops.count(g) && !s.taken.count(g)) {
                 s.taken.insert(g);
-                changed.push_back({GuidKey(g, 'x'), 0});
+                diff.push_back({GuidKey(g, 'x'), 0});
             }
     s.dropsSeen = cur.drops;
-    if (changed.empty()) return;
-    if (!host && NowSec() < s.adoptUntil) {
-        for (auto& f : changed) Remember(s.known, f.name, f.value);
-        QD_INFO(kTag, "kept {} entries of this player's own save out of the host's world (joined or game over)", changed.size());
+    if (diff.empty()) return;
+    if (!host && util::NowSec() < s.adoptUntil) {
+        for (auto& f : diff) Remember(s.known, f.name, f.value);
+        QD_INFO(kTag, "kept {} entries of this player's own save out of the host's world (joined or game over)", diff.size());
         return;
     }
     // An entry that differs from `known` right after a reload is the reload, not a player's action: known wins and
     // Reassert has just rewritten it. What still differs now is local progress.
-    for (auto& f : changed) Remember(s.known, f.name, f.value);
-    SendChunks(changed, false, [](const std::vector<uint8_t>& b) { coop::Broadcast(net::Channel::Reliable, b); });
-    QD_INFO(kTag, "sent {} changed entries", changed.size());
+    for (auto& f : diff) Remember(s.known, f.name, f.value);
+    SendChunks(diff, false, kEveryone);
+    QD_INFO(kTag, "sent {} changed entries, first {}", diff.size(), diff.front().name);
 }
 
 void OnMember(const coop::Member& m, bool joined) {
@@ -770,12 +1011,15 @@ void OnMember(const coop::Member& m, bool joined) {
         s.lastSave = save;
         s.lastWorld = ue::World();
     }
-    std::vector<net::FlagValue> all;
-    Flags(s.known, nullptr, all);
-    for (const Guid& g : s.taken) all.push_back({GuidKey(g, 'x'), 0});
-    const uint8_t slot = m.slot;
-    SendChunks(all, true, [slot](const std::vector<uint8_t>& b) { coop::SendToSlot(slot, net::Channel::Reliable, b); });
-    QD_INFO(kTag, "sent the full world state ({} entries) to slot {}", all.size(), slot);
+    const auto all = FullState(false);
+    SendChunks(all, true, m.slot);
+    QD_INFO(kTag, "sent the full world state ({} entries) to slot {}", all.size(), m.slot);
+}
+
+// A hooked game writer ran: the save changed here (unless the write is one of ours).
+void MarkLocalChange(hooks::CallInfo&) {
+    auto& s = S();
+    if (s.applying == 0) s.localDirty = true;
 }
 
 }  // namespace
@@ -811,7 +1055,7 @@ void WorldSyncPartyWiped() {
     auto& s = S();
     if (!coop::InSession()) return;
     s.wiped = true;
-    s.wipedAt = NowSec();
+    s.wipedAt = util::NowSec();
     QD_INFO(kTag, "game over for the party: the next reload is the host's save");
 }
 
@@ -826,12 +1070,14 @@ void WorldSyncNewRound() {
     s.dropsSeen.clear();
     s.eventsOut.clear();
     s.pollIn = 0;
+    s.periodicIn = 0;
+    s.localDirty = true;
     QD_INFO(kTag, "new round: the last game's shared world is forgotten");
 }
 
 bool WorldSyncReplayedRecently(const void* obj, double seconds) {
     auto& s = S();
-    const double now = NowSec();
+    const double now = util::NowSec();
     std::erase_if(s.replayed, [&](const auto& kv) { return now - kv.second > 60.0; });
     auto it = s.replayed.find(obj);
     return it != s.replayed.end() && now - it->second <= seconds;
@@ -843,11 +1089,27 @@ void WorldSyncInit() {
     s.inited = true;
     coop::On(net::MsgType::WorldFlags, &OnWorldFlags);
     coop::AddMemberListener(&OnMember);
+    auto& ids = s.hookIds;
     for (size_t i = 0; i < kMirroredCount; ++i)
-        hooks::AddPre(kMirrored[i], [i](hooks::CallInfo& ci) {
+        ids.push_back(hooks::AddPre(kMirrored[i], [i](hooks::CallInfo& ci) {
             QueueEvent(i, ci.object);
             return false;
-        });
+        }));
+    // local changes, the moment the game writes them
+    for (const char* fn : {kFnSaveIndex, kFnSaveNamed, kFnSaveDrop, kFnDeleteDrop}) ids.push_back(hooks::AddPost(fn, &MarkLocalChange));
+    // the index follows savable actors as they begin and end play (level streaming, spawned loot)
+    ids.push_back(hooks::AddPost(kFnBeginPlay, [](hooks::CallInfo& ci) {
+        if (!ci.object) return;
+        auto& st = S();
+        st.actors.insert(static_cast<SDK::ASavableActor_C*>(ci.object));
+        st.indexDirty = true;
+    }));
+    ids.push_back(hooks::AddPre(kFnEndPlay, [](hooks::CallInfo& ci) {
+        if (!ci.object) return false;
+        auto& st = S();
+        if (st.actors.erase(static_cast<SDK::ASavableActor_C*>(ci.object))) st.indexDirty = true;
+        return false;
+    }));
     s.ticker = gamethread::AddTicker("worldsync", [](float dt) { Tick(dt); });
     QD_INFO(kTag, "initialized");
 }
@@ -855,6 +1117,8 @@ void WorldSyncInit() {
 void WorldSyncShutdown() {
     auto& s = S();
     if (!s.inited) return;
+    for (hooks::HookId id : s.hookIds) hooks::Remove(id);
+    s.hookIds.clear();
     if (s.ticker) {
         gamethread::RemoveTicker(s.ticker);
         s.ticker = 0;

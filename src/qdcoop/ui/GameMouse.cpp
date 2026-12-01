@@ -20,13 +20,10 @@ namespace {
 bool g_changed = false;
 SDK::APlayerController* g_pc = nullptr;
 
+// A function of the widget library (UWidgetBlueprintLibrary), through reflection.
 template <class P>
 bool CallLib(const char* fn, P& p) {
-    SDK::UObject* cdo = SDK::UWidgetBlueprintLibrary::GetDefaultObj();
-    SDK::UFunction* f = cdo ? ue::FindFunction(cdo, fn) : nullptr;
-    if (!f) return false;
-    ue::CallFunction(cdo, f, &p);
-    return true;
+    return ue::Call(SDK::UWidgetBlueprintLibrary::GetDefaultObj(), fn, p);
 }
 
 }  // namespace

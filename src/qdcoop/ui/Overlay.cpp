@@ -6,6 +6,8 @@
 //   * The WndProc runs on the window thread (the game thread in UE4). It never calls ImGui directly: messages ImGui
 //     needs are queued and replayed through ImGui_ImplWin32_WndProcHandler at the start of the next ImGui frame.
 //   * Toast / PublishWorldLabels / AddMenuTab / SetMenuOpen are thread-safe.
+//   * Tabs, HUD drawers and world labels are published as immutable shared_ptr snapshots (tabs already sorted): the
+//     render thread takes the pointer under the lock and draws without copying anything.
 #include "qdcoop/ui/Overlay.h"
 #include "qdcoop/core/Core.h"
 
@@ -13,6 +15,7 @@
 #include "qdcoop/core/Log.h"
 #include "qdcoop/ui/GameMouse.h"
 #include "qdcoop/ui/I18n.h"
+#include "qdcoop/ui/Umg.h"
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -34,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -62,7 +66,6 @@ void*           g_presentTarget = nullptr;
 void*           g_resizeTarget = nullptr;
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_disabled{false};     // not D3D11 or fatal init error: pass-through forever
-std::atomic<bool> g_shuttingDown{false};
 
 // ---- render-thread state (guarded by g_renderMx)
 std::mutex                g_renderMx;
@@ -80,12 +83,14 @@ std::chrono::steady_clock::time_point g_lastRealMouseMove{};
 WNDPROC                 g_origWndProc = nullptr;
 std::atomic<bool>       g_wndProcInstalled{false};
 std::atomic<UINT>       g_menuVk{VK_F5};
+std::string             g_menuKeyName = "F5";   // config menuKey, copied in Init (config:: is game thread only)
 std::atomic<bool>       g_menuOpen{false};      // input captured (F5 menu OR ~ console is open)
 std::atomic<bool>       g_panelMenu{false};     // F5 menu visible
 std::atomic<bool>       g_panelConsole{false};  // ~ console visible
 std::atomic<bool>       g_panelModule{false};   // a module's pop-up window wants the input (SetInputCapture)
-std::mutex                                                   g_hudMx;
-std::vector<std::pair<std::string, std::function<void()>>>   g_hud;
+using HudList = std::vector<std::pair<std::string, std::function<void()>>>;
+std::mutex                     g_hudMx;
+std::shared_ptr<const HudList> g_hud = std::make_shared<const HudList>();   // replaced (never changed) under g_hudMx
 
 #if QD_DEV
 std::mutex                                     g_consoleMx;
@@ -118,9 +123,15 @@ struct Tab {
     int                   order = 100;
     uint64_t              seq = 0;
 };
-std::mutex       g_tabsMx;
-std::vector<Tab> g_tabs;
-uint64_t         g_tabSeq = 0;
+using TabList = std::vector<Tab>;
+std::mutex                     g_tabsMx;
+std::shared_ptr<const TabList> g_tabs = std::make_shared<const TabList>();   // sorted; replaced under g_tabsMx
+uint64_t                       g_tabSeq = 0;
+
+std::shared_ptr<const TabList> Tabs() {
+    std::lock_guard lk(g_tabsMx);
+    return g_tabs;
+}
 
 struct ToastItem {
     std::string text;
@@ -131,8 +142,8 @@ struct ToastItem {
 std::mutex            g_toastMx;
 std::deque<ToastItem> g_toasts;
 
-std::mutex              g_labelsMx;
-std::vector<WorldLabel> g_labels;
+std::mutex                                     g_labelsMx;
+std::shared_ptr<const std::vector<WorldLabel>> g_labels;   // the game thread's latest list (replaced under g_labelsMx)
 
 // ------------------------------------------------------------------ helpers
 
@@ -222,66 +233,64 @@ LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ApplyImeForMenu(h, w != 0);
         return 0;
     }
-    if (!g_shuttingDown) {
-        if (IsKeyboardMsg(m)) {
-            g_modCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            g_modShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            g_modAlt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        }
-        const UINT menuVk = g_menuVk.load();
-        if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == menuVk) {
-            if ((l & (1LL << 30)) == 0) SetMenuOpen(!g_panelMenu.load());   // ignore auto-repeat
-            return 0;
-        }
-        if ((m == WM_KEYUP || m == WM_SYSKEYUP) && w == menuVk) return 0;
+    if (IsKeyboardMsg(m)) {
+        g_modCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        g_modShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        g_modAlt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    }
+    const UINT menuVk = g_menuVk.load();
+    if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == menuVk) {
+        if ((l & (1LL << 30)) == 0) SetMenuOpen(!g_panelMenu.load());   // ignore auto-repeat
+        return 0;
+    }
+    if ((m == WM_KEYUP || m == WM_SYSKEYUP) && w == menuVk) return 0;
 #if QD_DEV
-        if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == VK_OEM_3) {   // ~ : debug console (dev flavour only)
-            if ((l & (1LL << 30)) == 0) SetConsoleOpen(!g_panelConsole.load());
-            return 0;
-        }
-        if ((m == WM_KEYUP || m == WM_SYSKEYUP) && w == VK_OEM_3) return 0;
-        if (m == WM_CHAR && (w == 0x60 || w == 0x7E || w == 0xB7)) return 0;   // the ~ key's own character
+    if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == VK_OEM_3) {   // ~ : debug console (dev flavour only)
+        if ((l & (1LL << 30)) == 0) SetConsoleOpen(!g_panelConsole.load());
+        return 0;
+    }
+    if ((m == WM_KEYUP || m == WM_SYSKEYUP) && w == VK_OEM_3) return 0;
+    if (m == WM_CHAR && (w == 0x60 || w == 0x7E || w == 0xB7)) return 0;   // the ~ key's own character
 #endif
 
-        if (g_menuOpen.load()) {
-            if (m == WM_INPUT) {
-                // Raw mouse deltas drive a virtual cursor in case the game keeps the OS cursor locked.
-                RAWINPUT ri{};
-                UINT size = sizeof(ri);
-                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
-                    ri.header.dwType == RIM_TYPEMOUSE && (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
-                    (ri.data.mouse.lLastX != 0 || ri.data.mouse.lLastY != 0)) {
-                    QueueMsg(h, kMsgRawDelta, static_cast<WPARAM>(static_cast<int32_t>(ri.data.mouse.lLastX)),
-                             static_cast<LPARAM>(static_cast<int32_t>(ri.data.mouse.lLastY)));
-                }
-                return DefWindowProcW(h, m, w, l);   // swallowed; DefWindowProc does the RIM_INPUT cleanup
+    if (g_menuOpen.load()) {
+        if (m == WM_INPUT) {
+            // Raw mouse deltas drive a virtual cursor in case the game keeps the OS cursor locked.
+            RAWINPUT ri{};
+            UINT size = sizeof(ri);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+                ri.header.dwType == RIM_TYPEMOUSE && (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
+                (ri.data.mouse.lLastX != 0 || ri.data.mouse.lLastY != 0)) {
+                QueueMsg(h, kMsgRawDelta, static_cast<WPARAM>(static_cast<int32_t>(ri.data.mouse.lLastX)),
+                         static_cast<LPARAM>(static_cast<int32_t>(ri.data.mouse.lLastY)));
             }
-            if (m == WM_IME_CHAR) {   // composed character (UTF-16 unit on a Unicode window) -> ImGui text input
-                QueueMsg(h, WM_CHAR, w, l);
-                return 0;
-            }
-            if (IsImeMsg(m)) return DefWindowProcW(h, m, w, l);   // default IME UI, bypassing the game's handler
-            if (IsKeyboardMsg(m) || IsMouseMsg(m)) {
-                QueueMsg(h, m, w, l);
-                const bool altF4 = m == WM_SYSKEYDOWN && w == VK_F4;
-                // Releases always reach the game so nothing stays "held" there; Alt+F4 keeps working.
-                if (!IsReleaseMsg(m) && !altF4) return 0;
-            } else if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
-                SetCursor(nullptr);   // ImGui draws its own cursor (io.MouseDrawCursor)
-                return TRUE;
-            }
+            return DefWindowProcW(h, m, w, l);   // swallowed; DefWindowProc does the RIM_INPUT cleanup
         }
-        switch (m) {   // window state ImGui needs even while the menu is closed
-            case WM_SETFOCUS:
-            case WM_KILLFOCUS:
-            case WM_SIZE:
-            case WM_DISPLAYCHANGE:
-            case WM_ACTIVATEAPP:
-                QueueMsg(h, m, w, l);
-                break;
-            default:
-                break;
+        if (m == WM_IME_CHAR) {   // composed character (UTF-16 unit on a Unicode window) -> ImGui text input
+            QueueMsg(h, WM_CHAR, w, l);
+            return 0;
         }
+        if (IsImeMsg(m)) return DefWindowProcW(h, m, w, l);   // default IME UI, bypassing the game's handler
+        if (IsKeyboardMsg(m) || IsMouseMsg(m)) {
+            QueueMsg(h, m, w, l);
+            const bool altF4 = m == WM_SYSKEYDOWN && w == VK_F4;
+            // Releases always reach the game so nothing stays "held" there; Alt+F4 keeps working.
+            if (!IsReleaseMsg(m) && !altF4) return 0;
+        } else if (m == WM_SETCURSOR && LOWORD(l) == HTCLIENT) {
+            SetCursor(nullptr);   // ImGui draws its own cursor (io.MouseDrawCursor)
+            return TRUE;
+        }
+    }
+    switch (m) {   // window state ImGui needs even while the menu is closed
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+        case WM_SIZE:
+        case WM_DISPLAYCHANGE:
+        case WM_ACTIVATEAPP:
+            QueueMsg(h, m, w, l);
+            break;
+        default:
+            break;
     }
     return CallWindowProcW(g_origWndProc, h, m, w, l);
 }
@@ -473,12 +482,13 @@ void DrawOutlinedText(ImDrawList* dl, ImVec2 pos, ImU32 color, float alpha, cons
 }
 
 void DrawWorldLabels() {   // behind the menu (background list): a name tag never covers the F5 window
-    std::vector<WorldLabel> labels;
+    std::shared_ptr<const std::vector<WorldLabel>> list;
     {
         std::lock_guard lk(g_labelsMx);
-        labels = g_labels;
+        list = g_labels;
     }
-    if (labels.empty()) return;
+    if (!list || list->empty()) return;
+    const std::vector<WorldLabel>& labels = *list;
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     for (const auto& l : labels) {
         if (l.alpha <= 0.01f || l.text.empty()) continue;
@@ -565,14 +575,8 @@ void DrawMenu() {
             shotScroll = g_shotScroll;
         }
     }
-    std::vector<Tab> tabs;
-    {
-        std::lock_guard lk(g_tabsMx);
-        tabs = g_tabs;
-    }
-    std::stable_sort(tabs.begin(), tabs.end(), [](const Tab& a, const Tab& b) {
-        return a.order != b.order ? a.order < b.order : a.seq < b.seq;
-    });
+    const std::shared_ptr<const TabList> tabsPtr = Tabs();
+    const TabList& tabs = *tabsPtr;
 
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
@@ -587,11 +591,17 @@ void DrawMenu() {
         if (tabs.empty()) {
             ImGui::TextDisabled("%s", Tr("menu.empty"));
         } else if (ImGui::BeginTabBar("##qdcoop_tabs")) {
-            for (auto& t : tabs) {
+            for (const auto& t : tabs) {
                 if (IsDebugTab(t.id)) continue;
                 const std::string label = std::string(Tr(t.title.c_str())) + "###" + t.id;
                 const ImGuiTabItemFlags tf = !shotTab.empty() && t.id == shotTab ? ImGuiTabItemFlags_SetSelected : 0;
                 if (ImGui::BeginTabItem(label.c_str(), nullptr, tf)) {
+                    // a tab switch clicks like the game's menus (not the tab shown when the window opens)
+                    static std::string s_lastTab;   // render thread only
+                    if (t.id != s_lastTab) {
+                        if (!s_lastTab.empty()) PlayMenuSound(MenuSound::Click);
+                        s_lastTab = t.id;
+                    }
                     // the tab's contents scroll on their own, so the tab row and the footer always stay in view
                     const float footer = ImGui::GetStyle().ItemSpacing.y * 2.0f + ImGui::GetTextLineHeightWithSpacing();
                     if (ImGui::BeginChild("##qdcoop_tab_body", ImVec2(0, -footer))) {
@@ -608,7 +618,7 @@ void DrawMenu() {
             ImGui::EndTabBar();
         }
         ImGui::Separator();
-        ImGui::TextDisabled("%s", TrF("menu.footer", config::Get().menuKey).c_str());
+        ImGui::TextDisabled("%s", TrF("menu.footer", g_menuKeyName).c_str());
     }
     ImGui::End();
     if (!open) SetMenuOpen(false);
@@ -616,15 +626,7 @@ void DrawMenu() {
 
 #if QD_DEV
 void DrawConsole() {
-    std::vector<Tab> tabs;
-    {
-        std::lock_guard lk(g_tabsMx);
-        for (auto& t : g_tabs)
-            if (IsDebugTab(t.id)) tabs.push_back(t);
-    }
-    std::stable_sort(tabs.begin(), tabs.end(), [](const Tab& a, const Tab& b) {
-        return a.order != b.order ? a.order < b.order : a.seq < b.seq;
-    });
+    const std::shared_ptr<const TabList> tabsPtr = Tabs();   // the debug tabs are picked out below
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(24, io.DisplaySize.y * 0.35f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
@@ -666,7 +668,8 @@ void DrawConsole() {
                 }
                 ImGui::EndTabItem();
             }
-            for (auto& t : tabs) {
+            for (const auto& t : *tabsPtr) {
+                if (!IsDebugTab(t.id)) continue;
                 const std::string label = t.title + "###" + t.id;
                 if (ImGui::BeginTabItem(label.c_str())) {
                     if (t.draw) t.draw();
@@ -722,12 +725,12 @@ void RenderFrame(IDXGISwapChain* sc) {
     DrawWorldLabels();
     DrawToasts();
     {
-        std::vector<std::pair<std::string, std::function<void()>>> hud;
+        std::shared_ptr<const HudList> hud;
         {
             std::lock_guard lk(g_hudMx);
             hud = g_hud;
         }
-        for (auto& h : hud)
+        for (const auto& h : *hud)
             if (h.second) h.second();
     }
     if (g_panelMenu.load()) DrawMenu();
@@ -748,7 +751,7 @@ void RenderFrame(IDXGISwapChain* sc) {
 }
 
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT syncInterval, UINT flags) {
-    if (!g_disabled && !g_shuttingDown && !(flags & DXGI_PRESENT_TEST)) {
+    if (!g_disabled && !(flags & DXGI_PRESENT_TEST)) {
         std::unique_lock lk(g_renderMx, std::try_to_lock);
         if (lk.owns_lock()) RenderFrame(sc);
     }
@@ -825,6 +828,7 @@ bool Init() {
 #endif
     if (g_hooksInstalled) return true;
     g_menuVk = ParseMenuKey(config::Get().menuKey);
+    g_menuKeyName = config::Get().menuKey;   // before the Present hook exists: the render thread only reads it
 
     void* present = nullptr;
     void* resize = nullptr;
@@ -853,32 +857,6 @@ bool Init() {
     g_hooksInstalled = true;
     QD_INFO(kTag, "Present/ResizeBuffers hooked (menu key {})", config::Get().menuKey);
     return true;
-}
-
-void Shutdown() {
-    if (!g_hooksInstalled) return;
-    g_shuttingDown = true;
-    if (g_wndProcInstalled && g_hwnd && g_origWndProc) {
-        SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
-        g_wndProcInstalled = false;
-    }
-    MH_DisableHook(g_presentTarget);
-    MH_DisableHook(g_resizeTarget);
-    MH_RemoveHook(g_presentTarget);
-    MH_RemoveHook(g_resizeTarget);
-    g_hooksInstalled = false;
-
-    std::lock_guard lk(g_renderMx);   // waits for an in-flight frame
-    if (g_imguiReady) {
-        ImGui_ImplDX11_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        g_imguiReady = false;
-    }
-    ReleaseRtv();
-    if (g_context) g_context->Release(), g_context = nullptr;
-    if (g_device) g_device->Release(), g_device = nullptr;
-    g_swapChain = nullptr;
 }
 
 bool IsMenuOpen() { return g_menuOpen.load(); }
@@ -935,7 +913,9 @@ void ApplyPanels() {
 
 void AddHudDrawer(const char* id, std::function<void()> draw) {
     std::lock_guard lk(g_hudMx);
-    g_hud.emplace_back(id ? id : "", std::move(draw));
+    auto next = std::make_shared<HudList>(*g_hud);
+    next->emplace_back(id ? id : "", std::move(draw));
+    g_hud = std::move(next);
 }
 
 void SetInputCapture(const char* who, bool on) {
@@ -957,21 +937,22 @@ void SetInputCapture(const char* who, bool on) {
 void AddMenuTab(const char* id, const char* title, std::function<void()> draw, int order) {
     std::lock_guard lk(g_tabsMx);
     const std::string sid = id ? id : "";
-    for (auto& t : g_tabs) {
-        if (t.id == sid) {   // re-registering replaces
-            t.title = title ? title : sid;
-            t.draw = std::move(draw);
-            t.order = order;
-            return;
-        }
+    auto next = std::make_shared<TabList>(*g_tabs);
+    auto it = std::find_if(next->begin(), next->end(), [&](const Tab& t) { return t.id == sid; });
+    if (it == next->end()) {
+        Tab t;
+        t.id = sid;
+        t.seq = ++g_tabSeq;
+        it = next->insert(next->end(), std::move(t));
     }
-    Tab t;
-    t.id = sid;
-    t.title = title ? title : sid;
-    t.draw = std::move(draw);
-    t.order = order;
-    t.seq = ++g_tabSeq;
-    g_tabs.push_back(std::move(t));
+    it->title = title ? title : sid;   // re-registering replaces
+    it->draw = std::move(draw);
+    it->order = order;
+    // sorted once here, not every frame
+    std::sort(next->begin(), next->end(), [](const Tab& a, const Tab& b) {
+        return a.order != b.order ? a.order < b.order : a.seq < b.seq;
+    });
+    g_tabs = std::move(next);
 }
 
 void Toast(const std::string& utf8, ToastKind kind, float seconds) {
@@ -987,8 +968,10 @@ void Toast(const std::string& utf8, ToastKind kind, float seconds) {
 }
 
 void PublishWorldLabels(std::vector<WorldLabel> labels) {
+    // built outside the lock; the render thread keeps drawing the previous list until the pointer is swapped
+    auto next = labels.empty() ? nullptr : std::make_shared<const std::vector<WorldLabel>>(std::move(labels));
     std::lock_guard lk(g_labelsMx);
-    g_labels = std::move(labels);
+    g_labels = std::move(next);
 }
 
 }  // namespace qd::ui

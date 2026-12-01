@@ -24,9 +24,20 @@ else()
     message(STATUS "Knights' Domain: RELEASE build (QD_DEV=0)")
 endif()
 
-add_compile_options(/utf-8 /MP /bigobj /permissive- /W3 /wd4244 /wd4267 /wd4018 /wd4005 /Zi)
+add_compile_options(/utf-8 /MP /bigobj /permissive- /Zi)
 add_link_options(/DEBUG /OPT:REF /OPT:ICF)   # PDBs for crash triage; not shipped
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+# Warnings: the mod's own targets get QD_WARNINGS (qd_mod_warnings below); vendored code builds with /W0.
+set(QD_WARNINGS /W3 /wd4244 /wd4267 /wd4018)
+function(qd_mod_warnings target)
+    target_compile_options(${target} PRIVATE ${QD_WARNINGS})
+endfunction()
+function(qd_vendor_warnings target)
+    target_compile_options(${target} PRIVATE /W0)
+endfunction()
+
+# Unit tests (the net tests below). ON by default in the dev flavour; a release configure can turn them on too.
+option(QD_BUILD_TESTS "Build the unit test executables" ${QD_DEV_BUILD})
 
 # The mod looks the engine addresses up at run time (qdcoop/core/EngineOffsets.cpp) and writes them into the SDK's
 # Offsets table, so that table has to consist of variables. See "Building" in README.md.
@@ -44,6 +55,7 @@ add_library(minhook STATIC
     ${QD_VENDOR}/minhook/src/buffer.c ${QD_VENDOR}/minhook/src/hook.c ${QD_VENDOR}/minhook/src/trampoline.c
     ${QD_VENDOR}/minhook/src/hde/hde64.c)
 target_include_directories(minhook PUBLIC ${QD_VENDOR}/minhook/include)
+qd_vendor_warnings(minhook)
 
 set(IMGUI ${QD_VENDOR}/imgui)
 add_library(imgui STATIC
@@ -52,6 +64,7 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${IMGUI} ${IMGUI}/backends)
 # d3dcompiler.lib of the Windows 10/11 SDK is the import library of d3dcompiler_47.dll (shipped with Windows 10+).
 target_link_libraries(imgui PUBLIC d3d11 dxgi d3dcompiler)
+qd_vendor_warnings(imgui)
 
 # ---------- net: no SDK, no game dependency ----------
 file(GLOB QD_NET_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/qdcoop/net/*.cpp)
@@ -65,6 +78,7 @@ endif()
 add_library(qdcoop_net STATIC ${QD_NET_MOD_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/qdcoop/core/Log.cpp)
 target_include_directories(qdcoop_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${QD_VENDOR})
 target_compile_definitions(qdcoop_net PUBLIC QD_DEV=${QD_DEV_VALUE})
+qd_mod_warnings(qdcoop_net)
 if (QD_DEV_BUILD)
     target_link_libraries(qdcoop_net PUBLIC ws2_32)
 endif()
@@ -72,7 +86,7 @@ endif()
 # The net unit tests drive two Sessions over the UDP loopback transport, so they always link a dev-flavour copy of
 # the net library (in the dev flavour that is qdcoop_net itself).
 file(GLOB QD_NET_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/net/*.cpp)
-if (QD_NET_TEST_SRC)
+if (QD_BUILD_TESTS AND QD_NET_TEST_SRC)
     if (QD_DEV_BUILD)
         set(QD_NET_TEST_LIB qdcoop_net)
     else()
@@ -80,10 +94,12 @@ if (QD_NET_TEST_SRC)
         target_include_directories(qdcoop_net_devtest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${QD_VENDOR})
         target_compile_definitions(qdcoop_net_devtest PUBLIC QD_DEV=1)
         target_link_libraries(qdcoop_net_devtest PUBLIC ws2_32)
+        qd_mod_warnings(qdcoop_net_devtest)
         set(QD_NET_TEST_LIB qdcoop_net_devtest)
     endif()
     add_executable(qdnet_tests ${QD_NET_TEST_SRC})
     target_link_libraries(qdnet_tests PRIVATE ${QD_NET_TEST_LIB})
+    qd_mod_warnings(qdnet_tests)
 endif()
 
 # ---------- main mod DLL ----------
@@ -105,12 +121,21 @@ add_library(QDCoop SHARED ${QD_MOD_SRC} ${QD_SDK_UNITS})
 set_target_properties(QDCoop PROPERTIES OUTPUT_NAME KnightsDomain)
 target_include_directories(QDCoop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${QD_VENDOR} ${QD_SDK})
 target_compile_definitions(QDCoop PRIVATE QD_DEV=${QD_DEV_VALUE})
+qd_mod_warnings(QDCoop)
+target_compile_options(QDCoop PRIVATE /wd4005)   # the SDK's Basic.hpp defines WIN32_LEAN_AND_MEAN without a guard
+# The big SDK headers almost every file of the mod includes, compiled once. A precompiled header is the first thing
+# every translation unit sees, which is also what the SDK include-order rule asks for (SDK before qdcoop headers: see
+# the top of qdcoop/sync/GameQueries.cpp; core/Unreal.h's forward declarations must not be the first FName MSVC sees).
+option(QD_PCH "Precompile the SDK headers for the mod DLL" ON)
+if (QD_PCH)
+    target_precompile_headers(QDCoop PRIVATE
+        ${QD_SDK}/SDK/Basic.hpp ${QD_SDK}/SDK/CoreUObject_classes.hpp ${QD_SDK}/SDK/Engine_classes.hpp)
+endif()
 # wintrust + crypt32: Authenticode check of steam_api64.dll (core/Ownership.cpp).
 target_link_libraries(QDCoop PRIVATE qdcoop_net minhook imgui wintrust crypt32 winhttp bcrypt)
 # voice chat (qdcoop/voice, ported from the Fallout co-op project): Opus 1.4 (vendor/opus, BSD-3-Clause) + Windows audio (WASAPI).
 include(${QD_VENDOR}/opus/CMakeLists.txt)
 target_include_directories(QDCoop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/qdcoop/voice)
-target_compile_definitions(QDCoop PRIVATE NOMINMAX)
 target_link_libraries(QDCoop PRIVATE nvcoop_opus ole32 avrt)
 
 # ---------- xinput1_3 proxy loader ----------
@@ -119,6 +144,7 @@ if (QD_PROXY_SRC)
     add_library(xinput1_3 SHARED ${QD_PROXY_SRC})
     set_target_properties(xinput1_3 PROPERTIES OUTPUT_NAME xinput1_3)
     target_compile_definitions(xinput1_3 PRIVATE QD_DEV=${QD_DEV_VALUE})
+    qd_mod_warnings(xinput1_3)
 endif()
 
 # ---------- motion math tests ----------
@@ -127,4 +153,5 @@ if (QD_MOTION_TEST_SRC)
     add_executable(qdmotion_tests ${QD_MOTION_TEST_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/qdcoop/sync/AttackMotion.cpp)
     target_include_directories(qdmotion_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(qdmotion_tests PRIVATE QD_DEV=${QD_DEV_VALUE})
+    qd_mod_warnings(qdmotion_tests)
 endif()
