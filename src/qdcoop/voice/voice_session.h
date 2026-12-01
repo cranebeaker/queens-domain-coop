@@ -47,6 +47,13 @@ public:
     // sendTo(slot, datagram): host: any guest slot; guest: slot 0 (the host). clients(): host: the joined guests' slots.
     using SendFn = std::function<void(uint8_t slot, const Bytes& datagram)>;
     using SlotsFn = std::function<std::vector<uint8_t>()>;
+    // Optional hand-off of the hearing side to the thread that renders it (the speakers' thread). When set,
+    // onDatagram() gives an accepted frame to `frame` instead of rx().push(), and playerLeft() gives the slot to `left`
+    // instead of rx().forget(), in call order; the owner applies them to rx() on that thread. Unset: rx() is used.
+    struct RxForward {
+        std::function<void(uint8_t who, uint16_t seq, uint8_t flags, const uint8_t* data, size_t size)> frame;
+        std::function<void(uint8_t who)> left;
+    };
 
     VoiceSession(const SessionConfig& cfg, IVoiceCodecFactory& codecs, SendFn send, SlotsFn clients);
 
@@ -54,8 +61,9 @@ public:
     void onDatagram(uint8_t fromSlot, const uint8_t* data, size_t size, uint64_t nowMs);
     // One 20 ms frame from the microphone (kFrameSamples samples).
     void feedMic(const int16_t* pcm, bool keyDown, bool selfMuted);
-    // The speaker side (the audio thread calls render under the caller's lock).
+    // The speaker side (the audio thread calls render under the caller's lock, or owns rx() with forwardRx()).
     void render(int16_t* stereo, size_t frames) { rx_.render(stereo, frames); }
+    void forwardRx(RxForward f) { forward_ = std::move(f); }
 
     VoiceReceiver& rx() { return rx_; }
     const VoiceReceiver& rx() const { return rx_; }
@@ -76,6 +84,7 @@ private:
     VoiceTransmitter tx_;
     std::map<uint8_t, VoiceLimiter> limiters_;
     SessionStats stats_;
+    RxForward forward_;
 };
 
 }  // namespace nvcoop::voice

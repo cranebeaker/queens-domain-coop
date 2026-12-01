@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+#include "qdcoop/core/Log.h"
+
 namespace SDK {
 class UObject; class UClass; class UFunction; class UWorld; class APlayerController; class ACharacter; class AActor;
 // FName is declared `class FName` in the SDK headers (Basic.hpp). Forward-declaring it as `struct` changes
@@ -41,5 +43,24 @@ void SeedGameRand(uint32_t seed);
 
 // Loads a UObject by path (StaticLoadObject via UKismetSystemLibrary soft refs or LoadObject equivalent). May hitch.
 SDK::UObject* LoadObject(std::string_view fullPath);
+
+// A live (not default, still valid) instance of `cls`, by a scan of GObjects; nullptr when there is none. Costly: cache
+// the result and check it with IsValid.
+SDK::UObject* FindLiveInstance(SDK::UClass* cls);
+
+// Calls the Blueprint-callable function `fn` by name on `obj` with its parameter struct (SDK::Params::...). Logs and
+// returns false when the function is not there.
+template <class P>
+bool Call(SDK::UObject* obj, const char* fn, P& params) {
+    SDK::UFunction* f = obj ? FindFunction(obj, fn) : nullptr;
+    if (!f) {
+        QD_WARN("ue", "{} not found on {}", fn, obj ? ClassName(obj) : std::string("null"));
+        return false;
+    }
+    CallFunction(obj, f, &params);
+    return true;
+}
+// Same for a function without parameters (a zeroed scratch buffer stands in for any unused return slot).
+bool CallNoParams(SDK::UObject* obj, const char* fn);
 
 }  // namespace qd::ue

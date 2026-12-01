@@ -1,5 +1,10 @@
 // Knights' Domain — config + paths. JSON via vendor/nlohmann/json.hpp. Missing keys keep
 // defaults; the file is rewritten with all keys on first run.
+//
+// Threads: the config is game thread only. Load() runs before the game thread pumps; after that Get(), Mutable() and
+// every Set*() belong to the game thread (the Set*() calls reassign the strings Get() returns). Other threads (the
+// render thread's menus, the audio thread) must not call Get(): they read copies the game thread hands them (the
+// CoopMenu snapshot, the voice view). paths:: is thread-safe (computed once, then read-only).
 #pragma once
 #include <string>
 
@@ -24,7 +29,7 @@ struct Config {
     int         profile = 1;           // dev: 2 => second instance (separate save + log + UDP client)
     std::string menuKey = "F5";
     std::string logLevel = "info";     // dev: debug|info|warn|error; release: info|warn|error
-    std::string language = "en";       // "en" | "zh"
+    std::string language = "en";       // "en" | "zh" | "ja"
     bool        languageFromFile = false;   // config.json had a valid "language" key (else: first-run detection)
     HpScale     hpScale;                 // custom difficulty: health added per extra player
     float       damageScale = 0.25f;     // custom difficulty: enemy damage added per extra player
@@ -38,7 +43,7 @@ bool Load();
 const Config& Get();
 Config& Mutable();
 bool Save();
-// sets the UI language ("en" / "zh") in memory and persists only that key to config.json (other on-disk values
+// sets the UI language ("en" / "zh" / "ja") in memory and persists only that key to config.json (other on-disk values
 // are kept as they are; command-line overrides are never written). Does not touch a config.json that failed to parse.
 // Game thread. Returns false when the file could not be written.
 bool SetLanguage(const std::string& lang);

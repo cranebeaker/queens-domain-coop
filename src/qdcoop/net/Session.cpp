@@ -80,16 +80,18 @@ int64_t ToNs(Clock::time_point t) {
 
 using IoMutex = std::recursive_mutex;
 
-// Traffic counters (payload bytes, without the transport's own headers). Session::Tick logs them once a minute
-// while somebody is connected.
-std::atomic<uint64_t> g_sentBytes{0}, g_recvBytes{0}, g_sentPackets{0}, g_recvPackets{0};
+// Traffic counters (payload bytes, without the transport's own headers), one set per Session. Session::Tick logs them
+// once a minute while somebody is connected. Atomic: the keepalive thread sends too.
+struct TrafficCounters {
+    std::atomic<uint64_t> sentBytes{0}, recvBytes{0}, sentPackets{0}, recvPackets{0};
+};
 
 // Serialises every ITransport call on the session's I/O lock. Holds references to the Session's lock and transport
 // slot, so it always forwards to the current transport (UDP Host() swaps it) and is a no-op while there is none.
 // Recursive lock: the Session sometimes holds `io` around a sequence of calls and still calls through here.
 class LockedTransport final : public ITransport {
 public:
-    LockedTransport(IoMutex& m, std::unique_ptr<ITransport>& t) : m_(m), t_(t) {}
+    LockedTransport(IoMutex& m, std::unique_ptr<ITransport>& t, TrafficCounters& c) : m_(m), t_(t), c_(c) {}
 
     bool Init() override {
         std::lock_guard l(m_);
@@ -103,8 +105,8 @@ public:
         std::lock_guard l(m_);
         const bool ok = t_ && t_->Send(to, ch, data, size);
         if (ok) {
-            g_sentBytes.fetch_add(size, std::memory_order_relaxed);
-            g_sentPackets.fetch_add(1, std::memory_order_relaxed);
+            c_.sentBytes.fetch_add(size, std::memory_order_relaxed);
+            c_.sentPackets.fetch_add(1, std::memory_order_relaxed);
         }
         return ok;
     }
@@ -115,8 +117,8 @@ public:
         t_->Poll(out);
         uint64_t bytes = 0;
         for (size_t i = before; i < out.size(); ++i) bytes += out[i].data.size();
-        g_recvBytes.fetch_add(bytes, std::memory_order_relaxed);
-        g_recvPackets.fetch_add(out.size() - before, std::memory_order_relaxed);
+        c_.recvBytes.fetch_add(bytes, std::memory_order_relaxed);
+        c_.recvPackets.fetch_add(out.size() - before, std::memory_order_relaxed);
     }
     void OpenPeer(PeerId peer) override {
         std::lock_guard l(m_);
@@ -138,6 +140,7 @@ public:
 private:
     IoMutex&                     m_;
     std::unique_ptr<ITransport>& t_;
+    TrafficCounters&             c_;
 };
 
 const char* StateName(SessionState s) {
@@ -194,7 +197,16 @@ struct Session::Impl {
     // ---- transport + I/O lock. `transport` is only (re)assigned while holding `io`; all calls go through `tx`.
     mutable IoMutex             io;
     std::unique_ptr<ITransport> transport;
-    LockedTransport             tx{io, transport};
+    TrafficCounters             traffic;
+    LockedTransport             tx{io, transport, traffic};
+
+    // ---- the once-a-minute traffic line (game thread): counter values at the last line
+    Clock::time_point trafficLast = Clock::now();
+    uint64_t          trafficSent = 0, trafficRecv = 0, trafficSentPk = 0, trafficRecvPk = 0;
+
+    // ---- game-thread scratch buffers, reused so a tick / broadcast does not allocate
+    std::vector<Packet> rxScratch;
+    std::vector<PeerId> peerScratch;
 
     // ---- keepalive thread
     std::vector<PeerId>   keepalivePeers;          // guarded by `io`: copy of `connected`, refreshed every Tick()
@@ -249,7 +261,7 @@ struct Session::Impl {
         Clock::time_point since{};
     };
     std::vector<LobbyRequest> lobbyRequests;
-    std::vector<LobbyInfo>    friendLobbies;
+    std::vector<LobbyInfo>    friendLobbies;   // kept across refreshes: replaced when data arrives, dropped on timeout
 
     // ------------------------------------------------------------ helpers
 
@@ -449,15 +461,20 @@ struct Session::Impl {
     }
 
     void PumpPackets(Clock::time_point now) {
+        // Borrow the reused buffer (a callback that pumps again would find it empty and use its own).
         std::vector<Packet> packets;
+        packets.swap(rxScratch);
+        packets.clear();
         tx.Poll(packets);   // the lock is released before any callback runs (callbacks Send through `tx` again)
         const uint32_t gen = generation;
         for (const Packet& p : packets) {
-            if (gen != generation || !inited) return;
+            if (gen != generation || !inited) break;
             if (!AdmitPacket(p.from, now)) continue;
             if (PeekType(p.data.data(), p.data.size()) == MsgType::Heartbeat) continue;
             if (self.OnPacket) self.OnPacket(p);
         }
+        packets.clear();
+        if (packets.capacity() > rxScratch.capacity()) rxScratch.swap(packets);
     }
 
     void SendHeartbeats(Clock::time_point now) {
@@ -712,7 +729,10 @@ struct Session::Impl {
                     friendLobbies.push_back(std::move(info));
                 it = lobbyRequests.erase(it);
             } else if (now - it->since > kLobbyDataTtl) {
-                it = lobbyRequests.erase(it);  // not a lobby of this mod, or the data never came
+                // not a lobby of this mod (any more), or the data never came: drop what the list still shows of it
+                const uint64_t lobby = it->lobby;
+                std::erase_if(friendLobbies, [lobby](const LobbyInfo& l) { return l.lobbyId == lobby; });
+                it = lobbyRequests.erase(it);
             } else {
                 ++it;
             }
@@ -826,12 +846,15 @@ void Session::Tick(float /*dt*/) {
     Impl& d = *impl_;
     if (!d.inited) return;
     {   // one traffic line a minute while connected
-        static Clock::time_point last = Clock::now();
-        static uint64_t ls = 0, lr = 0, lsp = 0, lrp = 0;
+        uint64_t& ls = d.trafficSent;
+        uint64_t& lr = d.trafficRecv;
+        uint64_t& lsp = d.trafficSentPk;
+        uint64_t& lrp = d.trafficRecvPk;
         const auto now = Clock::now();
-        const double sec = std::chrono::duration<double>(now - last).count();
+        const double sec = std::chrono::duration<double>(now - d.trafficLast).count();
         if (sec >= 60.0) {
-            const uint64_t sb = g_sentBytes.load(), rb = g_recvBytes.load(), sp = g_sentPackets.load(), rp = g_recvPackets.load();
+            const uint64_t sb = d.traffic.sentBytes.load(), rb = d.traffic.recvBytes.load();
+            const uint64_t sp = d.traffic.sentPackets.load(), rp = d.traffic.recvPackets.load();
             if (!d.connected.empty()) {
                 int ping = -1;
                 for (const auto& [p, info] : d.connected) ping = std::max(ping, d.tx.PingMs(p));
@@ -840,7 +863,7 @@ void Session::Tick(float /*dt*/) {
                         sec, (sb - ls) / 1024.0, (sb - ls) / sec, (sp - lsp) / sec, (rb - lr) / 1024.0, (rb - lr) / sec,
                         (rp - lrp) / sec, d.connected.size(), ping);
             }
-            last = now;
+            d.trafficLast = now;
             ls = sb; lr = rb; lsp = sp; lrp = rp;
         }
     }
@@ -1009,24 +1032,33 @@ void Session::Leave() {
 void Session::RefreshFriendLobbies() {
     Impl& d = *impl_;
     if (!d.inited || !d.Steam()) return;
-    d.friendLobbies.clear();
-    d.lobbyRequests.clear();
+    // The list is NOT cleared here (the co-op page refreshes every few seconds and it blinked empty each time): an
+    // entry is replaced when its fresh data arrives, dropped when no friend is in that lobby any more or when its data
+    // request times out (PollFriendLobbyData). A request still in flight keeps its start time so it can time out.
     const auto  now = Clock::now();
     const auto* api = d.api;
+    std::vector<uint64_t> seen;
+    const auto  wasSeen = [&seen](uint64_t lobby) { return std::find(seen.begin(), seen.end(), lobby) != seen.end(); };
     const int   n = api->SteamAPI_ISteamFriends_GetFriendCount(api->friends, steam::k_EFriendFlagImmediate);
+    size_t requested = 0;
     for (int i = 0; i < n; ++i) {
         const uint64_t friendId = api->SteamAPI_ISteamFriends_GetFriendByIndex(api->friends, i, steam::k_EFriendFlagImmediate);
         if (friendId == 0) continue;
         steam::FriendGameInfo_t info{};
         if (!api->SteamAPI_ISteamFriends_GetFriendGamePlayed(api->friends, friendId, &info)) continue;
-        if (!LooksLikeLobbyId(info.m_steamIDLobby)) continue;
-        const bool dup = std::any_of(d.lobbyRequests.begin(), d.lobbyRequests.end(),
-                                     [&](const Impl::LobbyRequest& r) { return r.lobby == info.m_steamIDLobby; });
-        if (dup) continue;
-        if (!api->SteamAPI_ISteamMatchmaking_RequestLobbyData(api->matchmaking, info.m_steamIDLobby)) continue;
-        d.lobbyRequests.push_back({info.m_steamIDLobby, friendId, now});
+        const uint64_t lobby = info.m_steamIDLobby;
+        if (!LooksLikeLobbyId(lobby) || wasSeen(lobby)) continue;
+        seen.push_back(lobby);
+        const bool inFlight = std::any_of(d.lobbyRequests.begin(), d.lobbyRequests.end(),
+                                          [lobby](const Impl::LobbyRequest& r) { return r.lobby == lobby; });
+        if (inFlight) continue;
+        if (!api->SteamAPI_ISteamMatchmaking_RequestLobbyData(api->matchmaking, lobby)) continue;
+        d.lobbyRequests.push_back({lobby, friendId, now});
+        ++requested;
     }
-    QD_INFO("net", "session: requested lobby data for {} friend lobbies", d.lobbyRequests.size());
+    std::erase_if(d.friendLobbies, [&](const LobbyInfo& l) { return !wasSeen(l.lobbyId); });
+    std::erase_if(d.lobbyRequests, [&](const Impl::LobbyRequest& r) { return !wasSeen(r.lobby); });
+    QD_INFO("net", "session: requested lobby data for {} friend lobbies", requested);
 }
 
 const std::vector<LobbyInfo>& Session::FriendLobbies() const { return impl_->friendLobbies; }
@@ -1067,9 +1099,17 @@ bool Session::Send(PeerId to, Channel ch, const void* data, size_t size) {
 }
 
 void Session::Broadcast(Channel ch, const void* data, size_t size, PeerId except) {
-    if (!impl_->transport) return;
-    for (PeerId p : Peers())
-        if (p != except) impl_->tx.Send(p, ch, data, size);
+    Impl& d = *impl_;
+    if (!d.transport) return;
+    // A copy of the peer list (a send must not see `connected` change under it), in a reused buffer. Swapped out so a
+    // nested Broadcast (none today) would just use a fresh one.
+    std::vector<PeerId> peers;
+    peers.swap(d.peerScratch);
+    peers.clear();
+    for (const auto& [p, info] : d.connected) peers.push_back(p);
+    for (PeerId p : peers)
+        if (p != except) d.tx.Send(p, ch, data, size);
+    d.peerScratch.swap(peers);
 }
 
 // ================================================================ SessionInternal.h

@@ -7,7 +7,6 @@
 namespace qd::ui {
 
 bool Init();        // hooks IDXGISwapChain::Present/ResizeBuffers + WndProc; safe to call from the game thread after core is ready
-void Shutdown();
 
 bool IsMenuOpen();  // F5 (config menuKey) toggles; while open, game keyboard/mouse input is swallowed
 void SetMenuOpen(bool open);

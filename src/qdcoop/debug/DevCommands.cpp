@@ -20,6 +20,7 @@
 #include "qdcoop/core/Hooks.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/net/Protocol.h"
 #include "SDK/FS_PlayerChar_classes.hpp"
 #include "qdcoop/sync/Coop.h"
@@ -29,6 +30,7 @@
 #include "qdcoop/sync/Summon.h"
 #include "qdcoop/ui/CoopPage.h"
 #include "qdcoop/sync/Party.h"
+#include "qdcoop/sync/PlayerSync.h"
 #include "qdcoop/sync/PoseDriver.h"
 #include "qdcoop/sync/Puppet.h"
 #include "qdcoop/ui/Overlay.h"
@@ -41,12 +43,6 @@
 #include <sstream>
 #include <string>
 #include <vector>
-
-namespace qd::playersync {
-SDK::AActor* PuppetActor(uint8_t slot);
-bool RemotePose(uint8_t slot, net::Vec3f& feet, float& yaw);
-void DebugTriggerAttack(uint8_t slot);
-}  // namespace qd::playersync
 
 namespace {
 constexpr const char* kTag = "dev";
@@ -64,12 +60,7 @@ SDK::UObject* LoadItem(const std::string& path) {
     return item;
 }
 
-bool CallOn(SDK::UObject* obj, const char* fn, void* params) {
-    SDK::UFunction* f = obj ? qd::ue::FindFunction(obj, fn) : nullptr;
-    if (!f) { QD_WARN(kTag, "function {} not found on {}", fn, qd::ue::ClassName(obj)); return false; }
-    qd::ue::CallFunction(obj, f, params);
-    return true;
-}
+using qd::ue::Call;
 
 void Give(const std::string& path, int count) {
     SDK::ACharacter* ch = qd::ue::LocalCharacter();
@@ -84,7 +75,7 @@ void Give(const std::string& path, int count) {
     p.Item.ObjectID.AssetPathName = qd::ue::MakeName(path);   // full "Package.Object" path, no sub-path
     p.Count = count;
     p.__WorldContext = ch;
-    if (CallOn(cdo, "AddItemToInventory", &p)) QD_INFO(kTag, "gave {} x{}", path, count);
+    if (Call(cdo, "AddItemToInventory", p)) QD_INFO(kTag, "gave {} x{}", path, count);
 }
 
 void Equip(const std::string& path) {
@@ -97,14 +88,14 @@ void Equip(const std::string& path) {
     SDK::Params::FS_PlayerChar_C_EquipItem slotP{};
     slotP.Item = data;
     slotP.SlotIndex = 0;
-    CallOn(ch, "EquipItem", &slotP);
+    Call(ch, "EquipItem", slotP);
     SDK::Params::FS_PlayerChar_C_AutoEquipItem autoP{};
     autoP.Item = data;
-    CallOn(ch, "AutoEquipItem", &autoP);
+    Call(ch, "AutoEquipItem", autoP);
     SDK::Params::FS_PlayerChar_C_EquipItemWeapon p{};
     p.Item = data;
-    CallOn(ch, "EquipItemWeapon", &p);
-    CallOn(ch, "TakeOutWeapons", nullptr);
+    Call(ch, "EquipItemWeapon", p);
+    qd::ue::CallNoParams(ch, "TakeOutWeapons");
     QD_INFO(kTag, "equipped {}", path);
 }
 
@@ -190,7 +181,10 @@ void Run(const std::string& line) {
     else if (cmd == "variant") { int v = -1; in >> v; qd::motion::DebugForceVariant(v); QD_INFO(kTag, "variant {}", v); }
     else if (cmd == "call") {   // call <BP function with no parameters> on the local character
         std::string fn; in >> fn;
-        if (auto* ch = qd::ue::LocalCharacter()) { if (CallOn(ch, fn.c_str(), nullptr)) QD_INFO(kTag, "called {}", fn); }
+        if (auto* ch = qd::ue::LocalCharacter()) {
+            if (qd::ue::CallNoParams(ch, fn.c_str())) QD_INFO(kTag, "called {}", fn);
+            else QD_WARN(kTag, "function {} not found on {}", fn, qd::ue::ClassName(ch));
+        }
     }
     else if (cmd == "tune") {   // tune <ClassName> <variant 0-2> <amp> <handPitch> <handYaw> <handRoll>
         std::string cls; int v = 0; float amp = 1, p = 0, y = 0, r = 0; in >> cls >> v >> amp >> p >> y >> r;
@@ -308,7 +302,7 @@ struct Registrar {
             qd::ui::SetConsoleHandler([](const std::string& line) { Run(line); });   // ~ console, any mode
             if (!DevMode()) return;
             qd::gamethread::AddTicker("devcmd", &Poll);
-            { const std::wstring p = CmdPath(); QD_INFO(kTag, "dev command file: {}", std::string(p.begin(), p.end())); }
+            QD_INFO(kTag, "dev command file: {}", qd::util::WideToUtf8(CmdPath()));
         });
     }
 } g_registrar;

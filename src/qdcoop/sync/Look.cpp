@@ -56,15 +56,8 @@ void SendMine() {
 void OnLook(uint8_t fromSlot, const uint8_t* data, size_t size) {
     net::MsgLook m;
     if (!net::Decode(data, size, m)) return;
-    if (coop::IsHost()) {
-        if (fromSlot == 0 || fromSlot >= net::kMaxPlayers) return;
-        m.slot = fromSlot;   // never trust the slot a client claims
-        g_heads[m.slot] = m.head;
-        for (const auto& mem : coop::Members())
-            if (mem.present && !mem.isLocal && mem.slot != fromSlot) SendOne(m.slot, m.head, mem.slot);
-        return;
-    }
-    if (fromSlot != 0) return;
+    // host: from a client (its verified slot), passed on to the others; client: from the host
+    if (!coop::AcceptRelayed(fromSlot, m, &net::MsgLook::slot, net::Channel::Reliable)) return;
     g_heads[m.slot] = m.head;
 }
 

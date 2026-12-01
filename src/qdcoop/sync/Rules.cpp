@@ -14,10 +14,10 @@
 #include "qdcoop/core/Hooks.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/EnemySync.h"
 
-#include <chrono>
 #include <vector>
 
 namespace qd::sync {
@@ -34,9 +34,6 @@ constexpr const char* kFnEnemySetPauseTD  = "/Game/Enemies/EnemyBase.EnemyBase_C
 constexpr float  kScanInterval = 0.5f;    // fallback scan for frozen enemies
 constexpr float  kFrozenCTD    = 0.01f;
 constexpr double kLogEverySec  = 10.0;
-
-using Clock = std::chrono::steady_clock;
-double Now() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
 
 enum class Field : uint8_t { PauseTD, EnemyPauseTDL };
 
@@ -159,7 +156,7 @@ void Tick(float dt) {
         s.scanAccum = 0;
         return;
     }
-    const double now = Now();
+    const double now = util::NowSec();
 
     // 1. No real pause: menus stay open, the world keeps running.
     if (SDK::UGameplayStatics::IsGamePaused(world)) {

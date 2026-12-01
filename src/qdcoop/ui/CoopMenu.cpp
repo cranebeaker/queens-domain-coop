@@ -1,6 +1,7 @@
-// Knights' Domain — F5 window tabs: Co-op / My Name / About (+ the dev-only debug page).
-// Draw callbacks run on the render thread: they only read a snapshot taken on the game thread (10 Hz ticker) and
-// gamethread::Post() every action.
+// Knights' Domain — F5 window tabs: Fix / About, the co-op lobby window (+ the dev-only debug page).
+// Draw callbacks run on the render thread: they only read a snapshot taken on the game thread (10 Hz ticker, only
+// while the overlay shows a window) and gamethread::Post() every action. That includes config values: config:: is
+// game thread only, so the ones drawn here travel in the snapshot.
 #include "qdcoop/ui/CoopMenu.h"
 
 #include "qdcoop/core/Config.h"
@@ -10,7 +11,7 @@
 #include "qdcoop/core/Ownership.h"
 #include "qdcoop/core/Updater.h"
 #include "qdcoop/sync/Coop.h"
-#include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/sync/Difficulty.h"
 #include "qdcoop/sync/Lobby.h"
 #include "qdcoop/sync/Look.h"
 #include "qdcoop/sync/Party.h"
@@ -22,6 +23,7 @@
 #include "qdcoop/sync/Puppet.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
+#include "qdcoop/ui/Umg.h"
 
 #include "imgui.h"
 
@@ -67,6 +69,15 @@ struct Snapshot {
     std::string                localName;
     int                        saveSlot = 0;
     std::string                profileKey;
+    // game-thread-only values the window shows (config:: and the difficulty in effect)
+    sync::DifficultyInfo       difficulty;
+    std::string                cfgDifficulty = "normal", autosave = "both";
+    config::HpScale            hpScale;
+    float                      damageScale = 0;
+#if QD_DEV
+    int                        profile = 1, udpPort = 0;
+    std::string                transport, udpHostIp;
+#endif
 };
 
 std::mutex           g_mx;
@@ -89,6 +100,20 @@ void TakeSnapshot() {
     s.localName = coop::LocalName();
     s.saveSlot = coop::ActiveSaveSlotCached();
     s.profileKey = coop::ProfileKey();
+    s.difficulty = sync::GetDifficultyInfo();
+    {
+        const config::Config& cfg = config::Get();
+        s.cfgDifficulty = cfg.difficulty;
+        s.autosave = cfg.autosave;
+        s.hpScale = cfg.hpScale;
+        s.damageScale = cfg.damageScale;
+#if QD_DEV
+        s.profile = cfg.profile;
+        s.udpPort = cfg.udpPort;
+        s.transport = cfg.transport;
+        s.udpHostIp = cfg.udpHostIp;
+#endif
+    }
     if (s.sessionOk) {
         net::Session& sess = coop::Session();
         s.state = sess.State();
@@ -128,6 +153,13 @@ Snapshot Copy() {
 }
 
 bool IsIdleLike(net::SessionState s) { return s == net::SessionState::Idle || s == net::SessionState::Failed; }
+
+// A button that clicks like the game's own menus (the sound is played on the game thread).
+bool Button(const char* label, const ImVec2& size = ImVec2(0, 0)) {
+    if (!ImGui::Button(label, size)) return false;
+    PlayMenuSound(MenuSound::Click);
+    return true;
+}
 
 // English / 中文, applied at once (render thread reads the atomic) and saved on the game thread.
 void DrawLanguageSwitch() {
@@ -181,45 +213,6 @@ void StatusLine(const Snapshot& s) {
 #endif
 }
 
-void DrawMembers(const Snapshot& s) {
-    ImGui::SeparatorText(Tr("coop.members"));
-    // 1.6.7: the host gets an X at the end of each friend's row to remove them
-    const bool kick = s.isHost && s.inSession;
-    if (ImGui::BeginTable("##members", kick ? 4 : 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn(Tr("coop.col.slot"), ImGuiTableColumnFlags_WidthFixed, 70.0f);
-        ImGui::TableSetupColumn(Tr("coop.col.name"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(Tr("coop.col.ping"), ImGuiTableColumnFlags_WidthFixed, 80.0f);
-        if (kick) ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 28.0f);
-        ImGui::TableHeadersRow();
-        for (const auto& m : s.members) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            if (m.slot == 0) ImGui::TextColored(kColGold, "%d %s", m.slot, Tr("coop.host_tag"));
-            else ImGui::Text("%d", m.slot);
-            ImGui::TableNextColumn();
-            if (m.isLocal) ImGui::TextColored(kColPink, "%s", TrF("coop.you", m.name).c_str());
-            else ImGui::TextUnformatted(m.name.c_str());
-            ImGui::TableNextColumn();
-            if (m.isLocal) ImGui::TextDisabled("-");
-            else if (m.ping < 0) ImGui::TextDisabled("?");
-            else ImGui::TextColored(m.ping < 80 ? kColOk : (m.ping < 180 ? kColWarn : kColErr), "%d ms", m.ping);
-            if (kick) {
-                ImGui::TableNextColumn();
-                if (!m.isLocal) {
-                    ImGui::PushID(m.slot);
-                    if (ImGui::SmallButton("X")) {
-                        const uint8_t slot = m.slot;
-                        gamethread::Post([slot] { coop::HostKick(slot); });
-                    }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", TrF("coop.kick", m.name).c_str());
-                    ImGui::PopID();
-                }
-            }
-        }
-        ImGui::EndTable();
-    }
-}
-
 void DrawFriendLobbies(const Snapshot& s) {
     ImGui::SeparatorText(Tr("coop.friends"));
 #if QD_DEV
@@ -230,7 +223,7 @@ void DrawFriendLobbies(const Snapshot& s) {
 #endif
     const bool idle = IsIdleLike(s.state);
     ImGui::BeginDisabled(!s.coopAllowed);
-    if (ImGui::Button(Tr("coop.refresh"))) gamethread::Post([] {
+    if (Button(Tr("coop.refresh"))) gamethread::Post([] {
             if (coop::CoopAllowed()) coop::Session().RefreshFriendLobbies();
         });
     ImGui::EndDisabled();
@@ -289,7 +282,7 @@ void DrawUpdateBanner() {
     switch (u.state) {
         case updater::State::Available:
             ImGui::TextColored(kColWarn, "%s", TrF("update.available", u.latest, core::kModVersion).c_str());
-            if (ImGui::Button(Tr("update.button"))) updater::BeginUpdate();
+            if (Button(Tr("update.button"))) updater::BeginUpdate();
             break;
         case updater::State::Downloading:
             ImGui::TextColored(kColWarn, "%s", TrF("update.downloading", u.percent).c_str());
@@ -299,7 +292,7 @@ void DrawUpdateBanner() {
             break;
         default:
             ImGui::TextColored(kColErr, "%s", TrF("update.failed", u.error).c_str());
-            if (ImGui::Button(Tr("update.retry"))) updater::BeginUpdate();
+            if (Button(Tr("update.retry"))) updater::BeginUpdate();
             break;
     }
     ImGui::PopTextWrapPos();
@@ -329,48 +322,11 @@ void DrawNotice() {
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
-    if (ImGui::Button(Tr("notice.ok"))) {
+    if (Button(Tr("notice.ok"))) {
         seen = 1;
         updater::MarkNoticeSeen();
     }
     ImGui::Separator();
-}
-
-// ---- Waiting room (the lobby on the main menu: ready up, the host starts)
-
-void DrawWaitingRoom() {
-    const sync::LobbyView v = sync::LobbyViewNow();
-    if (!v.waiting) return;
-    ImGui::SeparatorText(Tr("lobby.title"));
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextUnformatted(Tr(v.isHost ? "lobby.help_host" : "lobby.help_client"));
-    ImGui::PopTextWrapPos();
-    if (ImGui::BeginTable("##waiting", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn(Tr("coop.col.name"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(Tr("lobby.col.ready"), ImGuiTableColumnFlags_WidthFixed, 110.0f);
-        ImGui::TableHeadersRow();
-        for (const auto& r : v.rows) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            if (r.isLocal) ImGui::TextColored(kColPink, "%s", TrF("coop.you", r.name).c_str());
-            else ImGui::TextUnformatted(r.name.c_str());
-            ImGui::TableNextColumn();
-            if (r.isHost) ImGui::TextColored(kColGold, "%s", Tr("lobby.state.host"));
-            else if (r.ready) ImGui::TextColored(kColOk, "%s", Tr("lobby.state.ready"));
-            else ImGui::TextColored(kColWarn, "%s", Tr("lobby.state.waiting"));
-        }
-        ImGui::EndTable();
-    }
-    ImGui::Spacing();
-    if (v.isHost) {
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(v.allReady ? kColOk : kColWarn, "%s", Tr(v.allReady ? "lobby.host_go" : "lobby.host_wait"));
-        ImGui::PopTextWrapPos();
-    } else {
-        if (ImGui::Button(Tr(v.localReady ? "lobby.not_ready" : "lobby.ready"))) sync::LobbySetReady(!v.localReady);
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", Tr("lobby.client_wait"));
-    }
 }
 
 // ---- Difficulty (host's choice; clients see what the host picked)
@@ -379,17 +335,16 @@ float g_customHp = -1, g_customDamage = -1;   // custom sliders, in % per extra 
 
 int Pct(float mult) { return static_cast<int>(std::lround((mult - 1.0f) * 100.0f)); }
 
-void DrawAutosave();   // below
+void DrawAutosave(const Snapshot& s);   // below
 
-void DrawDifficulty() {
+void DrawDifficulty(const Snapshot& s) {
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::TextUnformatted(Tr("diff.title"));
-    const sync::DifficultyInfo d = sync::GetDifficultyInfo();
-    const auto& cfg = config::Get();
+    const sync::DifficultyInfo& d = s.difficulty;
     if (g_customHp < 0) {
-        g_customHp = cfg.hpScale.normal * 100.0f;
-        g_customDamage = cfg.damageScale * 100.0f;
+        g_customHp = s.hpScale.normal * 100.0f;
+        g_customDamage = s.damageScale * 100.0f;
     }
     auto pick = [](const char* preset) {
         const std::string p = preset;
@@ -401,7 +356,7 @@ void DrawDifficulty() {
         });
     };
     ImGui::BeginDisabled(!d.isHost);
-    std::string cur = cfg.difficulty;
+    std::string cur = s.cfgDifficulty;
     if (!d.isHost && d.players > 1) {   // a client shows what the host picked
         const float extra = static_cast<float>(d.players - 1);
         const float hp = (d.normal - 1.0f) / extra, dmg = (d.damage - 1.0f) / extra;
@@ -426,53 +381,6 @@ void DrawDifficulty() {
     if (!d.isHost) ImGui::TextDisabled("%s", Tr("diff.host_only"));
     ImGui::TextDisabled("%s", TrF("diff.effect", d.players, Pct(d.normal), Pct(d.elite), Pct(d.boss), Pct(d.damage)).c_str());
     ImGui::PopTextWrapPos();
-}
-
-void DrawCoopTab() {
-    DrawLanguageSwitch();
-    ImGui::Separator();
-    DrawUpdateBanner();
-    DrawNotice();
-
-    const Snapshot s = Copy();
-    if (!s.taken) {
-        ImGui::TextDisabled("%s", Tr("coop.loading"));
-        return;
-    }
-    ImGui::PushTextWrapPos(0.0f);
-    if (s.coopDisabled || s.ownership == core::Ownership::Failed) {
-        ImGui::TextColored(kColErr, "%s", Tr("own.failed"));   // red text at the top of the co-op page
-    } else if (!s.sessionOk) {
-        ImGui::TextColored(kColWarn, "%s", Tr("coop.starting"));
-    } else if (!s.coopAllowed) {
-        ImGui::TextColored(kColWarn, "%s", Tr("coop.verifying"));
-    }
-    ImGui::PopTextWrapPos();
-    StatusLine(s);
-
-    const bool idle = IsIdleLike(s.state);
-    ImGui::Spacing();
-    ImGui::BeginDisabled(!s.coopAllowed || !idle);
-    if (ImGui::Button(Tr("coop.host"))) gamethread::Post([] {
-            if (coop::CoopAllowed()) coop::Session().Host();
-        });
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!s.sessionOk || s.state == net::SessionState::Idle);
-    if (ImGui::Button(Tr("coop.leave"))) {
-        gamethread::Post([] {
-            if (!coop::SessionReady()) return;
-            coop::Session().Leave();
-            ui::Toast(Tr("toast.left_session"), ui::ToastKind::Info);
-        });
-    }
-    ImGui::EndDisabled();
-
-    DrawWaitingRoom();
-    DrawFriendLobbies(s);
-    DrawMembers(s);
-    DrawDifficulty();
-    DrawAutosave();
 }
 
 // ---- My Name
@@ -513,13 +421,13 @@ void DrawNameTab() {
     ImGui::SameLine();
     ImGui::TextDisabled("%zu/%zu", profiles::CountCodepoints(g_nameBuf), profiles::kMaxNameChars);
 
-    if (ImGui::Button(Tr("name.save"))) {
+    if (Button(Tr("name.save"))) {
         const std::string name = g_nameBuf;
         g_nameDirty = false;
         gamethread::Post([name] { coop::SetLocalName(name); });
     }
     ImGui::SameLine();
-    if (ImGui::Button(Tr("name.reset"))) {
+    if (Button(Tr("name.reset"))) {
         g_nameDirty = false;
         gamethread::Post([] { coop::SetLocalName(""); });
     }
@@ -600,7 +508,7 @@ void DrawLobbyWindow() {
         ImGui::TextColored(ImVec4(0.92f, 0.78f, 0.40f, 1.0f), "%s", Tr("lobby.window_title"));
         ImGui::SetWindowFontScale(1.1f);
         ImGui::SameLine(ImGui::GetWindowWidth() - 140.0f);
-        if (ImGui::Button(Tr("lobby.close"), ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ShowLobby(false);
+        if (Button(Tr("lobby.close"), ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ShowLobby(false);
         DrawUpdateBanner();
         DrawNotice();
         ImGui::PushTextWrapPos(0.0f);
@@ -613,7 +521,7 @@ void DrawLobbyWindow() {
         const bool idle = IsIdleLike(s.state);
         if (idle) {
             ImGui::BeginDisabled(!s.coopAllowed);
-            if (ImGui::Button(Tr("coop.host"), ImVec2(200, 0))) gamethread::Post([] {
+            if (Button(Tr("coop.host"), ImVec2(200, 0))) gamethread::Post([] {
                     if (coop::CoopAllowed()) coop::Session().Host();
                 });
             ImGui::EndDisabled();
@@ -628,7 +536,7 @@ void DrawLobbyWindow() {
                 if (v.isHost) {
                     ImGui::BeginDisabled(!v.allReady);
                     ImGui::SetWindowFontScale(1.3f);
-                    if (ImGui::Button(Tr("lobby.play_now"), ImVec2(260, 0))) {
+                    if (Button(Tr("lobby.play_now"), ImVec2(260, 0))) {
                         sync::LobbyHostPlayNow();
                         ShowLobby(false);
                     }
@@ -640,14 +548,14 @@ void DrawLobbyWindow() {
                     }
                 } else {
                     ImGui::SetWindowFontScale(1.3f);
-                    if (ImGui::Button(Tr(v.localReady ? "lobby.not_ready" : "lobby.ready"), ImVec2(260, 0))) sync::LobbySetReady(!v.localReady);
+                    if (Button(Tr(v.localReady ? "lobby.not_ready" : "lobby.ready"), ImVec2(260, 0))) sync::LobbySetReady(!v.localReady);
                     ImGui::SetWindowFontScale(1.1f);
                     ImGui::SameLine();
                     ImGui::TextDisabled("%s", Tr("lobby.client_wait"));
                 }
             }
             ImGui::Spacing();
-            if (ImGui::Button(Tr("coop.leave"), ImVec2(200, 0))) {
+            if (Button(Tr("coop.leave"), ImVec2(200, 0))) {
                 gamethread::Post([] {
                     if (!coop::SessionReady()) return;
                     coop::Session().Leave();
@@ -672,8 +580,8 @@ void DrawLobbyWindow() {
             ImGui::TextDisabled("%s", Tr("lobby.head_help"));
         }
         Heading(Tr("diff.title"));
-        DrawDifficulty();
-        DrawAutosave();
+        DrawDifficulty(s);
+        DrawAutosave(s);
         ImGui::Spacing();
         DrawLanguageSwitch();
         ImGui::TextDisabled("%s %s, %s", core::kModName, core::kModVersion, Tr("about.disclaimer"));
@@ -683,11 +591,11 @@ void DrawLobbyWindow() {
 }
 
 // ---- Autosave (1.6.10, host's choice): every two minutes and after big moments, big moments only, or off
-void DrawAutosave() {
+void DrawAutosave(const Snapshot& s) {
     ImGui::Spacing();
     ImGui::TextUnformatted(Tr("autosave.title"));
-    const bool host = sync::GetDifficultyInfo().isHost;
-    const std::string cur = config::Get().autosave;
+    const bool host = s.difficulty.isHost;
+    const std::string& cur = s.autosave;
     auto pick = [](const char* mode) {
         const std::string m = mode;
         gamethread::Post([m] { config::SetAutosave(m); });
@@ -702,7 +610,7 @@ void DrawAutosave() {
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("%s", Tr(host ? "autosave.help" : "autosave.host_only"));
     ImGui::PopTextWrapPos();
-    if (ImGui::Button(Tr("save.now"), ImVec2(320, 0))) sync::PartySaveNow();
+    if (Button(Tr("save.now"), ImVec2(320, 0))) sync::PartySaveNow();
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("%s", Tr("save.now_help"));
     ImGui::PopTextWrapPos();
@@ -716,28 +624,28 @@ void DrawFixTab() {
     ImGui::TextDisabled("%s", Tr("fix.help"));
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
-    if (ImGui::Button(Tr("fix.lobby"), ImVec2(320, 0))) {
+    if (Button(Tr("fix.lobby"), ImVec2(320, 0))) {
         SetMenuOpen(false);
         ShowLobby(true);
     }
     const bool client = s.inSession && !s.isHost;
     ImGui::BeginDisabled(!client);
-    if (ImGui::Button(Tr("fix.teleport"), ImVec2(320, 0))) gamethread::Post([] { sync::SummonToHost(); });
-    if (ImGui::Button(Tr("fix.resync"), ImVec2(320, 0))) {
+    if (Button(Tr("fix.teleport"), ImVec2(320, 0))) gamethread::Post([] { sync::SummonToHost(); });
+    if (Button(Tr("fix.resync"), ImVec2(320, 0))) {
         gamethread::Post([] { sync::WorldSyncRequestFull(); });
         ui::Toast(Tr("fix.resync_done"), ui::ToastKind::Info);
     }
     ImGui::EndDisabled();
-    if (ImGui::Button(Tr("fix.unstuck"), ImVec2(320, 0))) sync::PartyUnstuck();
+    if (Button(Tr("fix.unstuck"), ImVec2(320, 0))) sync::PartyUnstuck();
     ImGui::BeginDisabled(!(s.inSession && s.isHost));
-    if (ImGui::Button(Tr("fix.restore"), ImVec2(320, 0))) sync::PartyRestoreItems();
+    if (Button(Tr("fix.restore"), ImVec2(320, 0))) sync::PartyRestoreItems();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!s.inSession);
-    if (ImGui::Button(Tr("fix.items"), ImVec2(320, 0))) sync::PartyFixItems();
+    if (Button(Tr("fix.items"), ImVec2(320, 0))) sync::PartyFixItems();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!s.inSession);
-    if (ImGui::Button(Tr("fix.stand_up"), ImVec2(320, 0))) sync::PartyForceStandUp();
-    if (ImGui::Button(Tr("coop.leave"), ImVec2(320, 0))) {
+    if (Button(Tr("fix.stand_up"), ImVec2(320, 0))) sync::PartyForceStandUp();
+    if (Button(Tr("coop.leave"), ImVec2(320, 0))) {
         gamethread::Post([] {
             if (!coop::SessionReady()) return;
             coop::Session().Leave();
@@ -771,11 +679,11 @@ void DrawAboutTab() {
         ImGui::PopTextWrapPos();
         const bool busy = u.state == updater::State::Checking || u.state == updater::State::Downloading;
         ImGui::BeginDisabled(busy || u.state == updater::State::Installed);
-        if (ImGui::Button(Tr("about.check"))) updater::CheckNow();
+        if (Button(Tr("about.check"))) updater::CheckNow();
         ImGui::EndDisabled();
         if (u.state == updater::State::Available || (u.state == updater::State::Failed && !u.latest.empty())) {
             ImGui::SameLine();
-            if (ImGui::Button(Tr("update.button"))) updater::BeginUpdate();
+            if (Button(Tr("update.button"))) updater::BeginUpdate();
         }
     }
     ImGui::Spacing();
@@ -812,24 +720,23 @@ void ApplyDummyMode() {
 
 void DrawDebugTab() {
     const Snapshot s = Copy();
-    const auto& cfg = config::Get();
     const bool idle = IsIdleLike(s.state);
 
-    ImGui::TextDisabled("profile %d · transport %s · udp %s:%d · key %s", cfg.profile, cfg.transport.c_str(),
-                        cfg.udpHostIp.c_str(), cfg.udpPort, s.profileKey.c_str());
+    ImGui::TextDisabled("profile %d · transport %s · udp %s:%d · key %s", s.profile, s.transport.c_str(),
+                        s.udpHostIp.c_str(), s.udpPort, s.profileKey.c_str());
 
     ImGui::SeparatorText("UDP 回环（同机双开）");
     if (!s.udp) ImGui::TextColored(kColWarn, "当前传输是 Steam。UDP 测试请用 -qdcoop-transport=udp 启动。");
     ImGui::BeginDisabled(!s.udp || !s.sessionOk || !idle);
     char hostLabel[64];
-    std::snprintf(hostLabel, sizeof(hostLabel), "UDP 建房（端口 %d）", cfg.udpPort);
+    std::snprintf(hostLabel, sizeof(hostLabel), "UDP 建房（端口 %d）", s.udpPort);
     if (ImGui::Button(hostLabel)) gamethread::Post([] { coop::Session().Host(); });
     ImGui::SameLine();
     char joinLabel[96];
-    std::snprintf(joinLabel, sizeof(joinLabel), "UDP 加入 %s:%d", cfg.udpHostIp.c_str(), cfg.udpPort);
+    std::snprintf(joinLabel, sizeof(joinLabel), "UDP 加入 %s:%d", s.udpHostIp.c_str(), s.udpPort);
     if (ImGui::Button(joinLabel)) {
-        const std::string ip = cfg.udpHostIp;
-        const auto port = static_cast<uint16_t>(cfg.udpPort);
+        const std::string ip = s.udpHostIp;
+        const auto port = static_cast<uint16_t>(s.udpPort);
         gamethread::Post([ip, port] { coop::Session().JoinUdp(ip, port); });
     }
     ImGui::EndDisabled();
@@ -941,6 +848,12 @@ void InitCoopMenu() {
     if (g_ticker) return;
     TakeSnapshot();
     g_ticker = gamethread::AddTicker("coop-menu", [](float dt) {
+        // Only while the overlay shows a window (F5 menu, ~ console, the lobby window): nothing reads the snapshot
+        // otherwise. Primed so the first tick after a window opens takes one at once.
+        if (!IsMenuOpen()) {
+            g_accum = kSnapshotInterval;
+            return;
+        }
         g_accum += dt;
         if (g_accum < kSnapshotInterval) return;
         g_accum = 0;
@@ -966,12 +879,5 @@ void ShowLobby(bool open) {
 }
 
 bool LobbyShown() { return g_lobbyOpen.load(); }
-
-void ShutdownCoopMenu() {
-    if (g_ticker) {
-        gamethread::RemoveTicker(g_ticker);
-        g_ticker = 0;
-    }
-}
 
 }  // namespace qd::ui

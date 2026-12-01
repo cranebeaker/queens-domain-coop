@@ -4,21 +4,14 @@
 // Init/Shutdown/tick are game-thread only; GetEnemySyncStats() is thread-safe (menu / render thread).
 #pragma once
 #include "qdcoop/net/Protocol.h"
+#include "qdcoop/sync/Difficulty.h"   // the difficulty API moved there; kept reachable for older includers
+#include "qdcoop/sync/PlayerSync.h"   // playersync::RemotePose / PuppetActor, which callers used to get from here
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace SDK { class AActor; class UClass; }
-
-// ---- Interface enemy sync needs from PlayerSync. Implemented in PlayerSync.cpp; declared here so
-// ---- EnemySync.cpp / Summon.cpp can call it. Game thread only.
-namespace qd::playersync {
-// Returns the puppet actor of a remote slot (nullptr if not spawned). (EnemySync no longer uses it.)
-SDK::AActor* PuppetActor(uint8_t slot);
-// Latest interpolated feet position/yaw of a remote slot; false if unknown.
-bool RemotePose(uint8_t slot, net::Vec3f& feet, float& yaw);
-}  // namespace qd::playersync
 
 namespace qd::sync {
 
@@ -42,7 +35,7 @@ EnemySyncStats GetEnemySyncStats();   // thread-safe
 
 // ---- helpers shared with Rules.cpp / Summon.cpp (game thread) ----
 
-// Remote player info tracked from PlayerState: false if this slot has sent nothing for 2 s.
+// Remote player info from their latest PlayerState: false if this slot has sent nothing for 3 s.
 bool RemotePlayerInfo(uint8_t slot, bool& dead, bool& sameArea);
 // Fnv1a64(world name) & 0xFFFF — same formula as PlayerSync's areaId.
 uint16_t LocalAreaId();
@@ -62,12 +55,8 @@ bool         EnemyIsBossLike(uint64_t id);
 // the others and aliases the copy to the owner's id, so the add is synced like any other enemy.
 uint64_t     EnemyIdForNewActor(const SDK::AActor* actor);   // the id a spawner-less enemy gets here
 void         EnemySyncAlias(const SDK::AActor* actor, uint64_t id);
-
-// Difficulty (host's choice, see config::Scaling): call after the host changes it; the info is what is in effect
-// here (a client: what the host sent).
-void DifficultyChanged();
-struct DifficultyInfo { bool inSession = false, isHost = true; int players = 1; float normal = 1, elite = 1, boss = 1, damage = 1; };
-DifficultyInfo GetDifficultyInfo();
+// A Whaleking (or King of Stone) is registered in this world. BossSync only follows the poison pools then.
+bool         EnemyWhalekingHere();
 
 #if QD_DEV
 // ---- test tooling (dev flavour only; debug/DevCommands.cpp). `filter` = case-insensitive part of the enemy's class or
@@ -78,8 +67,8 @@ void DebugEnemyHp(const std::string& filter, float fraction);   // owner only: H
 void DebugEnemyHit(const std::string& filter, float damage);    // a hit by the local player (routed like a real one)
 void DebugEnemyWake(const std::string& filter);                 // ActivateTrap on our copy (like walking up to it)
 void DebugActorCount(const std::string& filter);                // actors whose class name contains the filter
-void DebugEnemyInteract(const std::string& filter);
-void DebugEnemyBars();                                          // every enemy health bar widget: its enemy, HP, fade state             // Interact(local player) on our copy
+void DebugEnemyInteract(const std::string& filter);             // Interact(local player) on our copy
+void DebugEnemyBars();                                          // every enemy health bar widget: its enemy, HP, fade state
 #endif
 
 }  // namespace qd::sync

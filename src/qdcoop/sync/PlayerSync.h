@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace SDK { class AActor; }
+namespace SDK { class AActor; class UWorld; }
 
 namespace qd::sync {
 
@@ -29,6 +29,9 @@ bool DebugDummyEnabled();
 uint16_t DebugDummyAction();
 float DebugDummySpeed();
 
+// Fnv1a64(world name) & 0xFFFF: the area id PlayerState carries (cached per world). 0 for no world.
+uint16_t AreaIdFor(SDK::UWorld* world);
+
 }  // namespace qd::sync
 
 // queries for enemy sync (EnemySync / Rules / Summon). Game thread only.
@@ -43,5 +46,14 @@ SDK::AActor* PuppetActor(uint8_t slot);
 // false when there is no usable pose: local slot, slot not present, no snapshot for 2 s, other area (areaId differs),
 // not in a session, or the local player is not in the game world. Valid even if the puppet itself failed to spawn.
 bool RemotePose(uint8_t slot, net::Vec3f& feet, float& yaw);
+
+// The newest PlayerState accepted from a remote slot (after the sequence check) and when it arrived (util::NowSec).
+// false when nothing arrived since that member joined.
+bool LatestState(uint8_t slot, net::MsgPlayerState& state, double& receivedAt);
+
+#if QD_DEV
+// Dev tooling (DevCommands "swing"): make a remote puppet swing right now, without waiting for the network edge.
+void DebugTriggerAttack(uint8_t slot);
+#endif
 
 }  // namespace qd::playersync

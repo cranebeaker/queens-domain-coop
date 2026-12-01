@@ -120,6 +120,13 @@ public:
         pos_ += n;
         return true;
     }
+    // Reads n raw bytes into `out` (resized to n). Fails if fewer than n bytes are left.
+    bool Bytes(std::vector<uint8_t>& out, size_t n) {
+        if (!ok_ || n > size_ - pos_) return Fail();
+        out.assign(p_ + pos_, p_ + pos_ + n);
+        pos_ += n;
+        return true;
+    }
     // Reads a u16 element count and sanity-checks it against the remaining bytes (each element needs >= minElemBytes).
     bool Count(uint16_t& n, size_t minElemBytes) {
         if (!U16(n)) return false;

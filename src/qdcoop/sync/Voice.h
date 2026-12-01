@@ -8,7 +8,6 @@
 namespace qd::sync {
 
 void VoiceInit();       // after coop::Init + ui::Init
-void VoiceShutdown();
 
 #if QD_DEV
 // Dev console "voice ...": tone 0|1 (a test tone instead of the microphone), key 0|1 (hold the talk key), status (one

@@ -27,6 +27,8 @@ bool InSession();                            // Hosting with >=1 peer, or Connec
 bool IsHost();                               // true when Idle too (solo player is the authority of their own world)
 int  PlayerCount();                          // members present including local, >= 1
 const std::array<Member, net::kMaxPlayers>& Members();
+// A member's display name; "Player <slot + 1>" when that slot is empty or has no name.
+std::string MemberName(uint8_t slot);
 std::optional<uint8_t> LocalSlot();
 std::optional<uint8_t> SlotOf(net::PeerId peer);
 bool HostKick(uint8_t slot);                 // host only: removes that player from the session (false: nothing to do)
@@ -41,6 +43,24 @@ void On(net::MsgType type, Handler handler);
 void SendToHost(net::Channel ch, const std::vector<uint8_t>& bytes);           // no-op when host
 void Broadcast(net::Channel ch, const std::vector<uint8_t>& bytes);            // host: to all clients; client: to host
 void SendToSlot(uint8_t slot, net::Channel ch, const std::vector<uint8_t>& bytes);
+// Host only: to every remote member except `exceptSlot`.
+void RelayExcept(uint8_t exceptSlot, net::Channel ch, const std::vector<uint8_t>& bytes);
+
+// The usual prologue of a message that names its sender in `slotField` and that the host passes on. Host: only from a
+// client; the verified sender is written over whatever the client claimed, and (relay) the message goes on to the
+// other clients. Client: only from the host, and never our own message echoed back. False: drop the message.
+template <class M>
+bool AcceptRelayed(uint8_t fromSlot, M& m, uint8_t M::*slotField, net::Channel ch, bool relay = true) {
+    if (IsHost()) {
+        if (fromSlot == 0 || fromSlot >= net::kMaxPlayers) return false;
+        m.*slotField = fromSlot;
+        if (relay) RelayExcept(fromSlot, ch, net::Encode(m));
+        return true;
+    }
+    if (fromSlot != 0 || m.*slotField >= net::kMaxPlayers) return false;
+    const auto local = LocalSlot();
+    return !(local && *local == m.*slotField);
+}
 
 // Lifecycle notifications for feature modules.
 std::function<void()>& OnSessionStarted();

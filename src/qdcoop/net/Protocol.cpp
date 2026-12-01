@@ -1,6 +1,7 @@
 // Knights' Domain — wire protocol codec. Field order == struct declaration order in Protocol.h.
 #include "qdcoop/net/Protocol.h"
 
+#include "qdcoop/core/Log.h"
 #include "qdcoop/net/ByteStream.h"
 
 #include <algorithm>
@@ -13,6 +14,30 @@ namespace {
 constexpr size_t kEnemyStatesHeaderBytes = 1 + 2 + 1 + 2;                      // type, seq, ownerSlot, count
 constexpr size_t kEnemyStateBytes = 8 + 12 + 4 + 4 + 4 + 1 + 1 + 1 + 1;        // 36
 constexpr size_t kMinStringBytes = 2;                                           // u16 length
+constexpr char   kTag[] = "net";
+
+// Encode side of a byte blob with a size cap the receiver enforces: a blob over the cap goes out empty (the receiver
+// would reject the whole message otherwise), and the sender's log says so.
+size_t CappedBlobSize(const std::vector<uint8_t>& data, size_t maxBytes, const char* what) {
+    if (data.size() <= maxBytes) return data.size();
+    QD_WARN(kTag, "encode: {} has {} bytes (max {}); sent empty", what, data.size(), maxBytes);
+    return 0;
+}
+// Same for a string the receiver caps but that cannot be cut (a path): over the cap it goes out empty.
+std::string_view CappedPath(const std::string& s, size_t maxBytes, const char* what) {
+    if (s.size() <= maxBytes) return s;
+    QD_WARN(kTag, "encode: {} is {} bytes (max {}); sent empty: {}", what, s.size(), maxBytes, s.substr(0, 80));
+    return {};
+}
+
+// PartyKind values a receiver accepts (the enum has gaps).
+bool IsPartyKind(uint8_t k) {
+    const auto in = [k](PartyKind lo, PartyKind hi) {
+        return k >= static_cast<uint8_t>(lo) && k <= static_cast<uint8_t>(hi);
+    };
+    return in(PartyKind::Downed, PartyKind::Chat) || in(PartyKind::TradeRequest, PartyKind::TradeDone) ||
+           in(PartyKind::Gift, PartyKind::KeyUsed);
+}
 
 ByteWriter Begin(MsgType t, size_t reserve = 16) {
     ByteWriter w(reserve);
@@ -359,29 +384,6 @@ bool Decode(const uint8_t* data, size_t size, MsgEnemyMontage& out) {
     });
 }
 
-// [u8 type][u64 enemyId][u8 ownerSlot][u32 layout][u16 n][n bytes]
-std::vector<uint8_t> Encode(const MsgEnemyBlob& m) {
-    const size_t n = std::min(m.data.size(), kMaxEnemyBlobBytes);
-    ByteWriter w = Begin(MsgType::EnemyBlob, 16 + n);
-    w.U64(m.enemyId);
-    w.U8(m.ownerSlot);
-    w.U32(m.layout);
-    w.U16(static_cast<uint16_t>(n));
-    w.Bytes(m.data.data(), n);
-    return w.Take();
-}
-bool Decode(const uint8_t* data, size_t size, MsgEnemyBlob& out) {
-    return DecodeInto(data, size, MsgType::EnemyBlob, out, [](ByteReader& r, MsgEnemyBlob& m) {
-        uint16_t n = 0;
-        if (!(r.U64(m.enemyId) && ReadSlot(r, m.ownerSlot) && r.U32(m.layout) && r.U16(n))) return false;
-        if (n > kMaxEnemyBlobBytes) return false;
-        m.data.resize(n);
-        for (uint16_t i = 0; i < n; ++i)
-            if (!r.U8(m.data[i])) return false;
-        return true;
-    });
-}
-
 // ---------------------------------------------------------------- world
 
 std::vector<uint8_t> Encode(const MsgWorldFlags& m) {
@@ -463,27 +465,24 @@ std::vector<uint8_t> Encode(const MsgHazard& m) {
     w.U64(m.enemyId);
     w.U8(m.ownerSlot);
     w.U8(m.flags);
-    w.Str(m.classPath);
+    w.Str(CappedPath(m.classPath, kMaxClassPathBytes, "Hazard classPath"));
     WriteVec(w, m.pos);
     WriteVec(w, m.rot);
     WriteVec(w, m.scale);
     w.U32(m.layout);
-    const size_t n = m.vars.size() <= kMaxHazardVarBytes ? m.vars.size() : 0;
+    const size_t n = CappedBlobSize(m.vars, kMaxHazardVarBytes, "Hazard vars");
     w.U16(static_cast<uint16_t>(n));
-    for (size_t i = 0; i < n; ++i) w.U8(m.vars[i]);
+    w.Bytes(m.vars.data(), n);
     for (uint32_t g : m.guid) w.U32(g);
     return w.Take();
 }
 bool Decode(const uint8_t* data, size_t size, MsgHazard& out) {
     return DecodeInto(data, size, MsgType::Hazard, out, [](ByteReader& r, MsgHazard& m) {
         uint16_t n = 0;
-        if (!(r.U64(m.enemyId) && r.U8(m.ownerSlot) && m.ownerSlot < kMaxPlayers && r.U8(m.flags) && r.Str(m.classPath) &&
-              m.classPath.size() <= kMaxClassPathBytes && ReadVec(r, m.pos) && ReadVec(r, m.rot) && ReadVec(r, m.scale) &&
-              r.U32(m.layout) && r.U16(n) && n <= kMaxHazardVarBytes))
+        if (!(r.U64(m.enemyId) && ReadSlot(r, m.ownerSlot) && r.U8(m.flags) && r.Str(m.classPath, kMaxClassPathBytes) &&
+              ReadVec(r, m.pos) && ReadVec(r, m.rot) && ReadVec(r, m.scale) && r.U32(m.layout) && r.U16(n) &&
+              n <= kMaxHazardVarBytes && r.Bytes(m.vars, n)))
             return false;
-        m.vars.resize(n);
-        for (auto& b : m.vars)
-            if (!r.U8(b)) return false;
         for (auto& g : m.guid)
             if (!r.U32(g)) return false;
         return true;
@@ -495,25 +494,20 @@ std::vector<uint8_t> Encode(const MsgCall& m) {
     w.U8(m.ownerSlot);
     w.U8(m.target);
     w.U64(m.enemyId);
-    w.Str(m.actorPath);
-    w.Str(m.fnPath);
+    w.Str(CappedPath(m.actorPath, kMaxCallPathBytes, "Call actorPath"));
+    w.Str(CappedPath(m.fnPath, kMaxCallPathBytes, "Call fnPath"));
     WriteVec(w, m.senderPos);
-    const size_t n = m.params.size() <= kMaxCallParamBytes ? m.params.size() : 0;
+    const size_t n = CappedBlobSize(m.params, kMaxCallParamBytes, "Call params");
     w.U16(static_cast<uint16_t>(n));
-    for (size_t i = 0; i < n; ++i) w.U8(m.params[i]);
+    w.Bytes(m.params.data(), n);
     return w.Take();
 }
 bool Decode(const uint8_t* data, size_t size, MsgCall& out) {
     return DecodeInto(data, size, MsgType::Call, out, [](ByteReader& r, MsgCall& m) {
         uint16_t n = 0;
-        if (!(r.U8(m.ownerSlot) && m.ownerSlot < kMaxPlayers && r.U8(m.target) && m.target <= kCallEnemy &&
-              r.U64(m.enemyId) && r.Str(m.actorPath) && m.actorPath.size() <= kMaxCallPathBytes && r.Str(m.fnPath) &&
-              m.fnPath.size() <= kMaxCallPathBytes && ReadVec(r, m.senderPos) && r.U16(n) && n <= kMaxCallParamBytes))
-            return false;
-        m.params.resize(n);
-        for (auto& b : m.params)
-            if (!r.U8(b)) return false;
-        return true;
+        return ReadSlot(r, m.ownerSlot) && r.U8(m.target) && m.target <= kCallEnemy && r.U64(m.enemyId) &&
+               r.Str(m.actorPath, kMaxCallPathBytes) && r.Str(m.fnPath, kMaxCallPathBytes) && ReadVec(r, m.senderPos) &&
+               r.U16(n) && n <= kMaxCallParamBytes && r.Bytes(m.params, n);
     });
 }
 
@@ -526,11 +520,16 @@ std::vector<uint8_t> Encode(const MsgParty& m) {
     w.U32(static_cast<uint32_t>(m.arg));
     w.U32(static_cast<uint32_t>(m.a));
     WriteVec(w, m.pos);
-    w.Str(m.text.size() <= kMaxPartyText ? m.text : std::string());
-    const size_t n = m.items.size() <= kMaxPartyItems ? m.items.size() : 0;
+    w.Str(m.text, kMaxPartyText);   // cut at a UTF-8 boundary (a long chat line loses its end, not everything)
+    size_t n = m.items.size();
+    if (n > kMaxPartyItems) {
+        QD_WARN(kTag, "encode: Party kind {} has {} items (max {}); sent without items", static_cast<int>(m.kind), n,
+                kMaxPartyItems);
+        n = 0;
+    }
     w.U8(static_cast<uint8_t>(n));
     for (size_t i = 0; i < n; ++i) {
-        w.Str(m.items[i].path.size() <= kMaxItemPathBytes ? m.items[i].path : std::string());
+        w.Str(CappedPath(m.items[i].path, kMaxItemPathBytes, "Party item path"));
         w.U32(static_cast<uint32_t>(m.items[i].count));
     }
     return w.Take();
@@ -539,10 +538,9 @@ bool Decode(const uint8_t* data, size_t size, MsgParty& out) {
     return DecodeInto(data, size, MsgType::Party, out, [](ByteReader& r, MsgParty& m) {
         uint8_t kind = 0, n = 0;
         uint32_t arg = 0, a = 0;
-        if (!(r.U8(kind) && ((kind >= 1 && kind <= 6) || (kind >= 10 && kind <= 17) || kind == 20 || kind == 21) && r.U8(m.fromSlot) &&
-              m.fromSlot < kMaxPlayers && r.U8(m.toSlot) && (m.toSlot < kMaxPlayers || m.toSlot == kPartyAll) &&
-              r.U32(m.id) && r.U32(arg) && r.U32(a) && ReadVec(r, m.pos) && r.Str(m.text) &&
-              m.text.size() <= kMaxPartyText && r.U8(n) && n <= kMaxPartyItems))
+        if (!(r.U8(kind) && IsPartyKind(kind) && ReadSlot(r, m.fromSlot) && r.U8(m.toSlot) &&
+              (m.toSlot < kMaxPlayers || m.toSlot == kPartyAll) && r.U32(m.id) && r.U32(arg) && r.U32(a) &&
+              ReadVec(r, m.pos) && r.Str(m.text, kMaxPartyText) && r.U8(n) && n <= kMaxPartyItems))
             return false;
         m.kind = static_cast<PartyKind>(kind);
         m.arg = static_cast<int32_t>(arg);
@@ -550,9 +548,9 @@ bool Decode(const uint8_t* data, size_t size, MsgParty& out) {
         m.items.resize(n);
         for (auto& it : m.items) {
             uint32_t c = 0;
-            if (!(r.Str(it.path) && it.path.size() <= kMaxItemPathBytes && r.U32(c))) return false;
+            if (!(r.Str(it.path, kMaxItemPathBytes) && r.U32(c))) return false;
             it.count = static_cast<int32_t>(c);
-            if (it.count < 0 || it.count > 9999) return false;
+            if (it.count < 0 || it.count > kMaxPartyItemCount) return false;
         }
         return true;
     });
@@ -570,13 +568,9 @@ std::vector<uint8_t> Encode(const MsgLobby& m) {
 }
 bool Decode(const uint8_t* data, size_t size, MsgLobby& out) {
     return DecodeInto(data, size, MsgType::Lobby, out, [](ByteReader& r, MsgLobby& m) {
-        uint8_t kind = 0;
-        if (!(r.U8(kind) && kind >= 1 && kind <= 3 && r.U8(m.fromSlot) && m.fromSlot < kMaxPlayers && r.U8(m.readyMask) &&
-              m.readyMask < (1u << kMaxPlayers) && r.U8(m.started) && m.started <= 1 && r.U8(m.saveSlot) && m.saveSlot < 16 &&
-              r.U8(m.isNew) && m.isNew <= 1))
-            return false;
-        m.kind = static_cast<LobbyKind>(kind);
-        return true;
+        return ReadEnum(r, m.kind, LobbyKind::Ready, LobbyKind::Start) && ReadSlot(r, m.fromSlot) &&
+               r.U8(m.readyMask) && m.readyMask < (1u << kMaxPlayers) && r.U8(m.started) && m.started <= 1 &&
+               r.U8(m.saveSlot) && m.saveSlot < kMaxSaveSlots && r.U8(m.isNew) && m.isNew <= 1;
     });
 }
 
@@ -587,23 +581,17 @@ std::vector<uint8_t> Encode(const MsgCharacter& m) {
     w.U32(m.id);
     w.U32(m.total);
     w.U32(m.offset);
-    const size_t n = m.data.size() <= 1024 ? m.data.size() : 0;
+    const size_t n = CappedBlobSize(m.data, kMaxCharacterChunkBytes, "Character data");
     w.U32(static_cast<uint32_t>(n));
-    for (size_t i = 0; i < n; ++i) w.U8(m.data[i]);
+    w.Bytes(m.data.data(), n);
     return w.Take();
 }
 bool Decode(const uint8_t* data, size_t size, MsgCharacter& out) {
     return DecodeInto(data, size, MsgType::Character, out, [](ByteReader& r, MsgCharacter& m) {
-        uint8_t kind = 0;
         uint32_t n = 0;
-        if (!(r.U8(kind) && kind >= 1 && kind <= 7 && r.U8(m.purpose) && m.purpose <= 1 && r.U32(m.id) && r.U32(m.total) &&
-              m.total <= kMaxCharacterBytes && r.U32(m.offset) && r.U32(n) && n <= 1024))
-            return false;
-        m.kind = static_cast<CharacterKind>(kind);
-        m.data.resize(n);
-        for (auto& b : m.data)
-            if (!r.U8(b)) return false;
-        return true;
+        return ReadEnum(r, m.kind, CharacterKind::Request, CharacterKind::Here) && r.U8(m.purpose) && m.purpose <= 1 &&
+               r.U32(m.id) && r.U32(m.total) && m.total <= kMaxCharacterBytes && r.U32(m.offset) && r.U32(n) &&
+               n <= kMaxCharacterChunkBytes && r.Bytes(m.data, n);
     });
 }
 
@@ -615,7 +603,7 @@ std::vector<uint8_t> Encode(const MsgLook& m) {
 }
 bool Decode(const uint8_t* data, size_t size, MsgLook& out) {
     return DecodeInto(data, size, MsgType::Look, out, [](ByteReader& r, MsgLook& m) {
-        return r.U8(m.slot) && m.slot < kMaxPlayers && r.U8(m.head) && m.head < kLookHeads;
+        return ReadSlot(r, m.slot) && r.U8(m.head) && m.head < kLookHeads;
     });
 }
 

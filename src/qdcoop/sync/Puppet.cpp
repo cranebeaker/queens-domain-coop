@@ -8,10 +8,11 @@
 
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
+#include "qdcoop/sync/GameQueries.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
 
-#include <chrono>
 #include <cstdio>
 #include <algorithm>
 #include <atomic>
@@ -32,8 +33,8 @@ constexpr const char* kMeshPath     = "/Game/NPCs/Knight/Knight_mesh.Knight_mesh
 constexpr const char* kHelmetPath   = "/Game/NPCs/Knight/Helmet_00_SM.Helmet_00_SM";
 constexpr const char* kSwordPath    = "/Game/Enemies/Boner_00/Equipment/ShinySword.ShinySword";
 constexpr const char* kCylinderPath = "/Engine/BasicShapes/Cylinder.Cylinder";
-constexpr const wchar_t* kHelmetSocket = L"Head";
-constexpr const wchar_t* kSwordSocket  = L"Weapon_R";
+constexpr const char* kHelmetSocket = "Head";
+constexpr const char* kSwordSocket  = "Weapon_R";
 // the knight's heads (Knight_head_00_MI .. 06): the look players pick for their avatar
 std::string HeadMaterialPath(int head) {
     char b[96];
@@ -133,7 +134,7 @@ int LoadMissingAnims() {
                     "/Game/Enemies/UndeadKnight/Animations/Knight_Undead_Attack_Montage.Knight_Undead_Attack_Montage"}, "anim attack");
     load(l.death, {"/Game/Enemies/UndeadKnight/Animations/Knight_Undead_Death.Knight_Undead_Death",
                    "/Game/Enemies/UndeadKnight/Animations/Knight_Undead_Death_Montage.Knight_Undead_Death_Montage"}, "anim death");
-    l.lastTryMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    l.lastTryMs = util::NowMs();
 
     auto& a = A();
     a.idle = l.idle ? l.idle : l.walk;
@@ -146,7 +147,7 @@ int LoadMissingAnims() {
 
 void RetryMissingAnims() {
     auto& l = Loaded();
-    if (g_statAnims >= 5 || l.retries >= 12 || static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) - l.lastTryMs < 10000) return;
+    if (g_statAnims >= 5 || l.retries >= 12 || util::NowMs() - l.lastTryMs < 10000) return;
     ++l.retries;
     const int before = g_statAnims;
     g_statAnims = LoadMissingAnims();
@@ -174,19 +175,6 @@ void EnsureAssets() {
     g_statTried = true;
 }
 
-SDK::FName MakeFName(const wchar_t* s) {
-    return SDK::UKismetStringLibrary::Conv_StringToName(UC::FString(s));
-}
-
-SDK::FTransform MakeTransform(const SDK::FVector& t = SDK::FVector(0, 0, 0), const SDK::FVector& s = SDK::FVector(1, 1, 1)) {
-    SDK::FTransform x{};
-    x.Rotation.X = x.Rotation.Y = x.Rotation.Z = 0;
-    x.Rotation.W = 1;
-    x.Translation = t;
-    x.Scale3D = s;
-    return x;
-}
-
 SDK::UStaticMeshComponent* AddStaticMesh(SDK::AActor* actor, SDK::UStaticMesh* mesh, bool manualAttach,
                                          const SDK::FTransform& rel) {
     if (!actor || !mesh) return nullptr;
@@ -203,9 +191,9 @@ SDK::UStaticMeshComponent* AddStaticMesh(SDK::AActor* actor, SDK::UStaticMesh* m
     return smc;
 }
 
-void AttachToSocket(SDK::UStaticMeshComponent* comp, SDK::USkeletalMeshComponent* parent, const wchar_t* socket) {
+void AttachToSocket(SDK::UStaticMeshComponent* comp, SDK::USkeletalMeshComponent* parent, const char* socket) {
     if (!comp || !parent) return;
-    const bool ok = comp->K2_AttachToComponent(parent, MakeFName(socket), SDK::EAttachmentRule::SnapToTarget,
+    const bool ok = comp->K2_AttachToComponent(parent, ue::MakeName(socket), SDK::EAttachmentRule::SnapToTarget,
                                                SDK::EAttachmentRule::SnapToTarget, SDK::EAttachmentRule::KeepRelative, false);
     if (!ok) QD_WARN(kTag, "attach to socket failed");
 }
@@ -238,12 +226,6 @@ const WeaponFitEntry kWeaponFits[] = {
 constexpr uint64_t kWeaponRetryMs = 10000;   // item / visual load failed (e.g. mid level-load): retry after this
 constexpr int      kWeaponMaxTries = 3;      // per item path, then give up and keep the knight sword
 
-uint64_t SteadyMs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count());
-}
-
 // Shared with the menu (render thread).
 std::mutex            g_fitMx;
 std::string           g_localWeapon;           // guarded by g_fitMx
@@ -262,12 +244,6 @@ WeaponFit FitFor(const std::string& path) {
     std::lock_guard lk(g_fitMx);
     if (g_fitOverridden && g_fitOverridePath == path) return g_fitOverride;
     return TableFit(path);
-}
-
-// "/Game/A/B/DA_Sword.DA_Sword" -> "DA_Sword"
-std::string ShortItemName(std::string_view path) {
-    const size_t cut = path.find_last_of("./");
-    return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
 }
 
 bool IsClassObject(SDK::UObject* o) { return o && ue::IsValid(o) && o->IsA(SDK::UClass::StaticClass()); }
@@ -296,7 +272,7 @@ SDK::UClass* ResolveVisualClass(const std::string& itemPath, bool& permanent) {
         permanent = true;
         return nullptr;
     }
-    const uint64_t now = SteadyMs();
+    const uint64_t now = util::NowMs();
     if (e.tries > 0 && now - e.lastTryMs < kWeaponRetryMs) return nullptr;
     ++e.tries;
     e.lastTryMs = now;
@@ -433,7 +409,7 @@ void DebugLogWeaponFitCpp() {
     const WeaponFit& f = info.fit;
     QD_INFO(kTag, "weapon fit for {} -> paste into kWeaponFits (Puppet.cpp), above the \"\" entry:", info.path);
     QD_INFO(kTag, "    {{\"{}\", {{{{{:.1f}f, {:.1f}f, {:.1f}f}}, {{{:.1f}f, {:.1f}f, {:.1f}f}}, {:.2f}f}}}},",
-            ShortItemName(info.path), f.loc[0], f.loc[1], f.loc[2], f.rot[0], f.rot[1], f.rot[2], f.scale);
+            ShortAssetName(info.path), f.loc[0], f.loc[1], f.loc[2], f.rot[0], f.rot[1], f.rot[2], f.scale);
 }
 
 float MeshYawOffset() { return g_yawOffset.load(std::memory_order_relaxed); }
@@ -491,9 +467,9 @@ bool Puppet::Spawn(const net::Vec3f& feet, float yaw) {
         skel_->SetSkeletalMesh(a.mesh, true);
         skel_->SetAnimationMode(SDK::EAnimationMode::AnimationSingleNode);
         animated_ = true;
-        AttachToSocket(AddStaticMesh(actor_, a.helmet, true, MakeTransform()), skel_, kHelmetSocket);
+        AttachToSocket(AddStaticMesh(actor_, a.helmet, true, motion::IdentityTransform()), skel_, kHelmetSocket);
         // M1 knight sword: shown until the first MsgEquip arrives, and whenever the real weapon cannot be shown.
-        sword_ = AddStaticMesh(actor_, a.sword, true, MakeTransform());
+        sword_ = AddStaticMesh(actor_, a.sword, true, motion::IdentityTransform());
         AttachToSocket(sword_, skel_, kSwordSocket);
         // visible PoseableMesh on top of the (hidden, still animating) source; moves the sword onto it.
         pose_.SetMeshForwardYaw(-MeshYawOffset());
@@ -502,7 +478,7 @@ bool Puppet::Spawn(const net::Vec3f& feet, float yaw) {
         ApplyHead();
     } else {
         // Fallback: a scaled engine cylinder standing on the feet point (cylinder is 100 cm tall, centred on its origin).
-        AddStaticMesh(actor_, a.cylinder, false, MakeTransform(SDK::FVector(0, 0, 90), SDK::FVector(0.6f, 0.6f, 1.8f)));
+        AddStaticMesh(actor_, a.cylinder, false, motion::MakeTransform(SDK::FVector(0, 0, 90), SDK::FVector(0.6f, 0.6f, 1.8f)));
     }
 
     state_ = Anim::None;
@@ -602,7 +578,7 @@ void Puppet::ApplyWeapon() {
         ShowSword(true);
         if (!permanent) {
             weaponDirty_ = true;
-            weaponRetryMs_ = SteadyMs() + kWeaponRetryMs;
+            weaponRetryMs_ = util::NowMs() + kWeaponRetryMs;
         }
         return;
     }
@@ -619,7 +595,7 @@ void Puppet::ApplyWeapon() {
 
     SDK::USceneComponent* root = a->K2_GetRootComponent();
     SDK::USceneComponent* hand = pose_.VisibleMesh() ? pose_.VisibleMesh() : static_cast<SDK::USceneComponent*>(skel_);
-    const bool attached = root && root->K2_AttachToComponent(hand, MakeFName(kSwordSocket), SDK::EAttachmentRule::SnapToTarget,
+    const bool attached = root && root->K2_AttachToComponent(hand, ue::MakeName(kSwordSocket), SDK::EAttachmentRule::SnapToTarget,
                                                              SDK::EAttachmentRule::SnapToTarget,
                                                              SDK::EAttachmentRule::KeepRelative, false);
     if (!attached) {
@@ -633,7 +609,7 @@ void Puppet::ApplyWeapon() {
     weaponBaseScale_[2] = root->RelativeScale3D.Z;
     ApplyWeaponFit();
     ShowSword(false);
-    QD_INFO(kTag, "slot {}: holding {} ({})", slot_, ShortItemName(weaponPath_), ue::Name(cls));
+    QD_INFO(kTag, "slot {}: holding {} ({})", slot_, ShortAssetName(weaponPath_), ue::Name(cls));
 }
 
 void Puppet::ApplyWeaponFit() {
@@ -704,7 +680,7 @@ void Puppet::Update(uint16_t actionId, float speed2D, float dt) {
 
     // Held weapon: retry a failed load, respawn a visual that vanished, follow the debug fit sliders.
     if (weaponWanted_) {
-        const uint64_t nowMs = SteadyMs();
+        const uint64_t nowMs = util::NowMs();
         if (weapon_ && !ue::IsValid(weapon_)) {
             weapon_ = nullptr;
             weaponDirty_ = true;

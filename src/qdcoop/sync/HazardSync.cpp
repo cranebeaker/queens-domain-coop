@@ -24,15 +24,17 @@
 #include "qdcoop/sync/BossSync.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/core/Util.h"
+#include "qdcoop/sync/SyncMath.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qd::sync {
@@ -63,6 +65,32 @@ SDK::FVector GetVelocity(const std::array<uint32_t, 4>& g) {
     std::memcpy(&v.Z, &g[2], 4);
     return v;
 }
+// Where an actor is: position, rotation (pitch, yaw, roll) and scale, as the message carries them.
+void PutTransform(net::MsgHazard& m, SDK::AActor* a) {
+    const SDK::FRotator rot = a->K2_GetActorRotation();
+    m.pos = ToVec(a->K2_GetActorLocation());
+    m.rot = {rot.Pitch, rot.Yaw, rot.Roll};
+    m.scale = ToVec(a->GetActorScale3D());
+}
+// ... and back, as a spawn transform. Check Finite() first: a NaN in a transform crashes the engine.
+SDK::FTransform SpawnTransform(const net::MsgHazard& m) {
+    SDK::FTransform t{};
+    t.Rotation = SDK::UKismetMathLibrary::Conv_RotatorToTransform(SDK::FRotator(m.rot.x, m.rot.y, m.rot.z)).Rotation;
+    t.Translation = ToFVector(m.pos);
+    t.Scale3D = ToFVector(m.scale);
+    return t;
+}
+bool Finite(const net::MsgHazard& m) {
+    for (float v : {m.pos.x, m.pos.y, m.pos.z, m.rot.x, m.rot.y, m.rot.z, m.scale.x, m.scale.y, m.scale.z})
+        if (!std::isfinite(v)) return false;
+    return true;
+}
+// Within 100 m of the local player (what is further away is not shown here). False without a player.
+bool NearLocalPlayer(const net::Vec3f& p) {
+    SDK::ACharacter* me = ue::LocalCharacter();
+    return me && Dist(me->K2_GetActorLocation(), p) <= 10000.f;
+}
+
 constexpr const char* kTrySpawningItem = "/Game/Blueprints/ItemSystem/SpawnItemDrop.SpawnItemDrop_C:TrySpawningItem";
 constexpr const char* kPickupClass = "/Game/Blueprints/CoreItemPickupActor.CoreItemPickupActor_C";
 // Reward and dialogue NPCs a boss spawns for the player who talks to its body (Shrineboss / Necronomicon / Whaleking
@@ -81,7 +109,6 @@ constexpr size_t kLocationOffset = 0x70;  // SpawnItemDrop_C_TrySpawningItem::Lo
 constexpr double kRollWindowSec = 4.0;     // a drop pickup this soon after a roll ...
 constexpr float  kRollRadiusCm = 600.0f;   // ... and this close to where it was rolled belongs to it
 
-double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 constexpr uint8_t kRefNone = 0, kRefEnemy = 1;
 
 struct Field {
@@ -99,6 +126,8 @@ struct Layout {
 struct State {
     bool inited = false;
     gamethread::TickerId ticker = 0;
+    std::vector<hooks::HookId> hookIds;
+    double nextPrune = 0;
     bool spawningRemote = false;
     SDK::UClass* pickupCls = nullptr;
     SDK::UClass* npcCls = nullptr;
@@ -110,7 +139,9 @@ struct State {
     struct Recent { double at; SDK::UClass* cls; SDK::FVector where; };
     std::vector<Recent> sentDrops;            // drops we rolled and sent: a twin from another machine is not spawned
     std::vector<Roll> rolls;
-    std::unordered_map<const void*, bool> knownDrops;   // drop pickups already seen (sent or received)
+    // drop pickups already seen (sent or received). Keyed by address: pruned of actors that are gone before every
+    // scan, so a new pickup the engine puts at a freed one's address is not taken for it.
+    std::unordered_set<const void*> knownDrops;
     SDK::UWorld* dropWorld = nullptr;
     std::vector<net::MsgHazard> outbox;      // filled inside the spawn hook, sent by the ticker
     std::vector<net::MsgHazard> inbox;       // received, spawned by the ticker (never inside a hook)
@@ -287,12 +318,7 @@ void OnSpawned(SDK::UObject* caller, SDK::UFunction*, void* result) {
         m.flags = kIsPlayerShot;
         m.classPath = ue::PathName(actor->Class);
         if (m.classPath.empty() || m.classPath.size() > net::kMaxClassPathBytes) return;
-        const SDK::FVector loc = actor->K2_GetActorLocation();
-        const SDK::FRotator rot = actor->K2_GetActorRotation();
-        const SDK::FVector sc = actor->GetActorScale3D();
-        m.pos = {loc.X, loc.Y, loc.Z};
-        m.rot = {rot.Pitch, rot.Yaw, rot.Roll};
-        m.scale = {sc.X, sc.Y, sc.Z};
+        PutTransform(m, actor);
         PutVelocity(m.guid, pm->Velocity);
         s.outbox.push_back(std::move(m));
         return;
@@ -335,12 +361,7 @@ void OnSpawned(SDK::UObject* caller, SDK::UFunction*, void* result) {
     if (m.classPath.empty() || m.classPath.size() > net::kMaxClassPathBytes) return;
     if (actor->Owner == enemy) m.flags |= kOwnerIsEnemy;
     if (static_cast<SDK::AActor*>(actor->Instigator) == enemy) m.flags |= kInstigatorIsEnemy;
-    const SDK::FVector loc = actor->K2_GetActorLocation();
-    const SDK::FRotator rot = actor->K2_GetActorRotation();
-    const SDK::FVector sc = actor->GetActorScale3D();
-    m.pos = {loc.X, loc.Y, loc.Z};
-    m.rot = {rot.Pitch, rot.Yaw, rot.Roll};
-    m.scale = {sc.X, sc.Y, sc.Z};
+    PutTransform(m, actor);
     const Layout& l = LayoutFor(actor->Class);
     m.layout = l.hash;
     if (!l.fields.empty()) Capture(actor, l, enemy, m.vars);
@@ -354,6 +375,12 @@ bool IsDropPickup(SDK::AActor* a) {
            static_cast<SDK::ACoreItemPickupActor_C*>(a)->IsADrop;
 }
 
+// Pickups that are gone leave the known set: once the engine frees one, a new pickup may get its address. Run often
+// (every scan, every roll, and every few seconds), so an entry goes before its address can be reused.
+void PruneKnownDrops() {
+    std::erase_if(S().knownDrops, [](const void* p) { return !ue::IsValid(static_cast<const SDK::UObject*>(p)); });
+}
+
 // Owner: send every new drop pickup that belongs to a recent roll of one of our enemies.
 void ScanDrops(double now) {
     auto& s = S();
@@ -362,6 +389,7 @@ void ScanDrops(double now) {
         s.dropWorld = w;
         s.knownDrops.clear();
     }
+    PruneKnownDrops();
     std::erase_if(s.rolls, [&](const State::Roll& r) { return now - r.at > kRollWindowSec; });
     std::erase_if(s.sentDrops, [&](const State::Recent& r) { return now - r.at > kRollWindowSec * 2; });
     if (s.rolls.empty() || !ue::IsValid(s.pickupCls)) return;
@@ -374,43 +402,38 @@ void ScanDrops(double now) {
         // 1.6.21: held, not lying on the ground (a teammate's weapon in their avatar's hand uses the weapon's pickup
         // class: swapped next to a kill, it was sent as that enemy's loot and the weapon lay on the ground)
         if (a->GetAttachParentActor()) {
-            s.knownDrops[a] = true;
+            s.knownDrops.insert(a);
             continue;
         }
         // a pickup the game hands over through the world, never loot: a weapon that evolves (WeaponEvoAnimation
         // spawns the new weapon at the player and grants it from there), a reward an enemy or NPC gives. Next to a
         // kill it was sent as that enemy's loot, and the evolved weapon lay on the ground for everyone else.
         if (static_cast<SDK::ACoreItemPickupActor_C*>(a)->TransientPickup) {
-            s.knownDrops[a] = true;
+            s.knownDrops.insert(a);
             continue;
         }
         // spawned at run time: "<Class>_C_<number>". Pickups placed in a level ("Herb_Item_BP_2") that stream in
         // near a kill are not its loot.
         if (ue::Name(a).rfind(ue::Name(a->Class) + "_", 0) != 0) {
-            s.knownDrops[a] = true;
+            s.knownDrops.insert(a);
             continue;
         }
         const SDK::FVector at = a->K2_GetActorLocation();
         const State::Roll* best = nullptr;
         float bestD = kRollRadiusCm;
         for (const auto& r : s.rolls) {
-            const float dx = at.X - r.where.X, dy = at.Y - r.where.Y, dz = at.Z - r.where.Z;
-            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float d = Dist(at, r.where);
             if (d <= bestD) { bestD = d; best = &r; }
         }
         if (!best) continue;
-        s.knownDrops[a] = true;
+        s.knownDrops.insert(a);
         net::MsgHazard m;
         m.enemyId = best->enemy;
         m.ownerSlot = *slot;
         m.flags = kIsDrop;
         m.classPath = ue::PathName(a->Class);
         if (m.classPath.empty() || m.classPath.size() > net::kMaxClassPathBytes) continue;
-        const SDK::FRotator rot = a->K2_GetActorRotation();
-        const SDK::FVector sc = a->GetActorScale3D();
-        m.pos = {at.X, at.Y, at.Z};
-        m.rot = {rot.Pitch, rot.Yaw, rot.Roll};
-        m.scale = {sc.X, sc.Y, sc.Z};
+        PutTransform(m, a);
         auto* sa = static_cast<SDK::ASavableActor_C*>(a);
         if (sa->GUIDs.Num() >= 1) {
             const SDK::FGuid& g = sa->GUIDs[0];
@@ -435,15 +458,9 @@ void SpawnPlayerShot(const net::MsgHazard& m) {
     SDK::UClass* cls = ue::FindClass(m.classPath);
     if (!w || !me || !cls || !cls->IsSubclassOf(SDK::AActor::StaticClass()) || cls->IsSubclassOf(SDK::APawn::StaticClass())) return;
     const SDK::FVector vel = GetVelocity(m.guid);
-    for (float v : {m.pos.x, m.pos.y, m.pos.z, m.rot.x, m.rot.y, m.rot.z, m.scale.x, m.scale.y, m.scale.z, vel.X, vel.Y, vel.Z})
-        if (!std::isfinite(v)) return;
-    const SDK::FVector p = me->K2_GetActorLocation();
-    const float dx = m.pos.x - p.X, dy = m.pos.y - p.Y, dz = m.pos.z - p.Z;
-    if (dx * dx + dy * dy + dz * dz > 10000.f * 10000.f) return;   // far away: nothing to show
-    SDK::FTransform t{};
-    t.Rotation = SDK::UKismetMathLibrary::Conv_RotatorToTransform(SDK::FRotator(m.rot.x, m.rot.y, m.rot.z)).Rotation;
-    t.Translation = SDK::FVector(m.pos.x, m.pos.y, m.pos.z);
-    t.Scale3D = SDK::FVector(m.scale.x, m.scale.y, m.scale.z);
+    if (!Finite(m) || !std::isfinite(vel.X) || !std::isfinite(vel.Y) || !std::isfinite(vel.Z)) return;
+    if (!NearLocalPlayer(m.pos)) return;   // far away: nothing to show
+    const SDK::FTransform t = SpawnTransform(m);
     s.spawningRemote = true;
     SDK::AActor* a = SDK::UGameplayStatics::BeginDeferredActorSpawnFromClass(w, cls, t, SDK::ESpawnActorCollisionHandlingMethod::AlwaysSpawn, nullptr);
     if (a) {
@@ -483,17 +500,12 @@ void SpawnRemote(const net::MsgHazard& m) {
     // even when our copy of whatever spawned it is not mapped yet (a spawner's second boss, right after a respawn).
     if (!enemy && !isDrop) {
         if (!(m.flags & kIsAdd)) return;
-        SDK::ACharacter* me = ue::LocalCharacter();   // ... and only near us (the spawner's area is loaded here)
-        if (!me) return;
-        const SDK::FVector p = me->K2_GetActorLocation();
-        const float dx = m.pos.x - p.X, dy = m.pos.y - p.Y, dz = m.pos.z - p.Z;
-        if (dx * dx + dy * dy + dz * dz > 10000.f * 10000.f) return;
+        if (!NearLocalPlayer(m.pos)) return;   // ... and only near us (the spawner's area is loaded here)
     }
     if (isDrop) {
-        const double now = NowSec();
+        const double now = util::NowSec();
         for (const auto& r : s.sentDrops) {
-            const float dx = m.pos.x - r.where.X, dy = m.pos.y - r.where.Y, dz = m.pos.z - r.where.Z;
-            if (r.cls == cls && now - r.at < kRollWindowSec * 2 && dx * dx + dy * dy + dz * dz < 200.f * 200.f) {
+            if (r.cls == cls && now - r.at < kRollWindowSec * 2 && Dist(r.where, m.pos) < 200.f) {
                 QD_INFO(kTag, "drop {} skipped: we rolled the same one here", m.classPath);
                 return;
             }
@@ -501,20 +513,15 @@ void SpawnRemote(const net::MsgHazard& m) {
     }
     const bool add = (m.flags & kIsAdd) != 0;
     if (!cls->IsSubclassOf(SDK::AActor::StaticClass()) || (cls->IsSubclassOf(SDK::APawn::StaticClass()) && !add)) return;
-    for (float v : {m.pos.x, m.pos.y, m.pos.z, m.rot.x, m.rot.y, m.rot.z, m.scale.x, m.scale.y, m.scale.z})
-        if (!std::isfinite(v)) return;
+    if (!Finite(m)) return;
 
-    SDK::FTransform t{};
-    const SDK::FRotator rot(m.rot.x, m.rot.y, m.rot.z);
-    t.Rotation = SDK::UKismetMathLibrary::Conv_RotatorToTransform(rot).Rotation;
-    t.Translation = SDK::FVector(m.pos.x, m.pos.y, m.pos.z);
-    t.Scale3D = SDK::FVector(m.scale.x, m.scale.y, m.scale.z);
+    const SDK::FTransform t = SpawnTransform(m);
     s.spawningRemote = true;
     SDK::AActor* a = SDK::UGameplayStatics::BeginDeferredActorSpawnFromClass(
         w, cls, t, SDK::ESpawnActorCollisionHandlingMethod::AlwaysSpawn,
         (enemy && (m.flags & kOwnerIsEnemy)) ? enemy : nullptr);
     if (a) {
-        if (isDrop) s.knownDrops[a] = true;
+        if (isDrop) s.knownDrops.insert(a);
         if (enemy && (m.flags & kInstigatorIsEnemy) && enemy->IsA(SDK::APawn::StaticClass()))
             a->Instigator = static_cast<SDK::APawn*>(enemy);
         const Layout& l = LayoutFor(cls);
@@ -533,19 +540,13 @@ void SpawnRemote(const net::MsgHazard& m) {
         SDK::UGameplayStatics::FinishSpawningActor(a, t);
         if (m.flags & kIsFired) {   // thrown on the owner's machine: on its way here too
             if (SDK::UProjectileMovementComponent* pm = ProjectileOf(a)) pm->Velocity = GetVelocity(m.guid);
-            if (SDK::UFunction* fn = ue::FindFunction(a, "Fire")) {
-                alignas(16) uint8_t parms[16] = {};
-                ue::CallFunction(a, fn, parms);
-            }
+            ue::CallNoParams(a, "Fire");
         }
         if (drop && !setGuid()) QD_WARN(kTag, "drop {} spawned without a GUID slot", m.classPath);
         if (drop) {
             // the owner's TrySpawningItem wrote its ItemDrops entry; ours was skipped, so the pickup writes it now
             // (only drops the game saves: coins and pot loot are not kept in the save)
-            if (SDK::UFunction* fn = IsDropPickup(a) ? ue::FindFunction(a, "SaveDropData") : nullptr) {
-                alignas(16) uint8_t parms[64] = {};
-                ue::CallFunction(a, fn, parms);
-            }
+            if (IsDropPickup(a)) ue::CallNoParams(a, "SaveDropData");
             QD_INFO(kTag, "drop {} spawned and saved with the owner's GUID {:08X}...", m.classPath, m.guid[0]);
         }
         ++s.spawned;
@@ -556,14 +557,7 @@ void SpawnRemote(const net::MsgHazard& m) {
 void OnHazard(uint8_t fromSlot, const uint8_t* data, size_t size) {
     net::MsgHazard m;
     if (!net::Decode(data, size, m)) return;
-    if (coop::IsHost()) {
-        m.ownerSlot = fromSlot;
-        const std::vector<uint8_t> bytes = net::Encode(m);
-        for (const coop::Member& mem : coop::Members())
-            if (mem.present && !mem.isLocal && mem.slot != fromSlot) coop::SendToSlot(mem.slot, net::Channel::Reliable, bytes);
-    } else if (fromSlot != 0) {
-        return;
-    }
+    if (!coop::AcceptRelayed(fromSlot, m, &net::MsgHazard::ownerSlot, net::Channel::Reliable)) return;
     if (!(m.flags & (kIsDrop | kIsPlayerShot)) && EnemyOwnedHere(m.enemyId)) return;   // ownership moved to us: our copy spawns its own
     S().inbox.push_back(std::move(m));
 }
@@ -575,7 +569,12 @@ void Tick(float) {
         s.inbox.clear();
         return;
     }
-    if (!s.rolls.empty()) ScanDrops(NowSec());
+    if (!s.rolls.empty()) {
+        ScanDrops(util::NowSec());
+    } else if (util::NowSec() >= s.nextPrune) {
+        s.nextPrune = util::NowSec() + 2.0;
+        PruneKnownDrops();
+    }
     if (!s.outbox.empty()) {
         std::vector<net::MsgHazard> out;
         out.swap(s.outbox);
@@ -599,7 +598,7 @@ void Tick(float) {
 }  // namespace
 
 void HazardIgnoreActor(const void* actor) {
-    if (actor) S().knownDrops[actor] = true;
+    if (actor) S().knownDrops.insert(actor);
 }
 
 void HazardSyncInit() {
@@ -608,7 +607,7 @@ void HazardSyncInit() {
     s.inited = true;
     coop::On(net::MsgType::Hazard, &OnHazard);
     // Loot: the enemy's owner rolls it. Others skip their own roll and get the owner's drop through OnSpawned.
-    hooks::AddPre(kTrySpawningItem, [](hooks::CallInfo& ci) {
+    s.hookIds.push_back(hooks::AddPre(kTrySpawningItem, [](hooks::CallInfo& ci) {
         auto& st = S();
         if (!coop::InSession() || !ci.params) return false;
         SDK::AActor* dropper = *reinterpret_cast<SDK::AActor**>(static_cast<uint8_t*>(ci.params) + kDropperOffset);
@@ -627,19 +626,20 @@ void HazardSyncInit() {
         // animation, after the replay itself)
         if (WorldSyncReplaying() || (valid && WorldSyncReplayedRecently(dropper, 15.0))) return true;
         const auto* loc = reinterpret_cast<const SDK::FVector*>(static_cast<uint8_t*>(ci.params) + kLocationOffset);
-        st.rolls.push_back({NowSec(), id, *loc});
+        st.rolls.push_back({util::NowSec(), id, *loc});
         // pickups that exist before the roll are not its loot (coins and pot loot are not flagged as saved drops,
         // so "new since the roll" is what tells them apart)
         if (!ue::IsValid(st.pickupCls)) st.pickupCls = ue::FindClass(kPickupClass);
         if (st.pickupCls) {
+            PruneKnownDrops();
             std::vector<SDK::AActor*> existing;
             ActorsOfClass(st.pickupCls, existing);
-            for (SDK::AActor* a : existing) st.knownDrops[a] = true;
+            for (SDK::AActor* a : existing) st.knownDrops.insert(a);
         }
         return false;
-    });
+    }));
     // 1.6.14: a golem's rock is held in its hand (kLocalOnly) and sent when it is thrown
-    hooks::AddPost(kGolemRockFire, [](hooks::CallInfo& ci) {
+    s.hookIds.push_back(hooks::AddPost(kGolemRockFire, [](hooks::CallInfo& ci) {
         auto& st = S();
         auto* rock = static_cast<SDK::AActor*>(ci.object);
         if (st.spawningRemote || !coop::InSession() || !rock || !ue::IsValid(rock)) return;
@@ -658,15 +658,10 @@ void HazardSyncInit() {
         if (rock->Owner == enemy) m.flags |= kOwnerIsEnemy;
         if (static_cast<SDK::AActor*>(rock->Instigator) == enemy) m.flags |= kInstigatorIsEnemy;
         m.classPath = ue::PathName(rock->Class);
-        const SDK::FVector loc = rock->K2_GetActorLocation();
-        const SDK::FRotator rot = rock->K2_GetActorRotation();
-        const SDK::FVector sc = rock->GetActorScale3D();
-        m.pos = {loc.X, loc.Y, loc.Z};
-        m.rot = {rot.Pitch, rot.Yaw, rot.Roll};
-        m.scale = {sc.X, sc.Y, sc.Z};
+        PutTransform(m, rock);
         PutVelocity(m.guid, pm->Velocity);
         st.outbox.push_back(std::move(m));
-    });
+    }));
     if (!hooks::AddNativePost("/Script/Engine.GameplayStatics:FinishSpawningActor", &OnSpawned))
         QD_WARN(kTag, "FinishSpawningActor not hooked: enemy projectiles stay local");
     s.ticker = gamethread::AddTicker("hazardsync", [](float dt) { Tick(dt); });
@@ -676,6 +671,8 @@ void HazardSyncInit() {
 void HazardSyncShutdown() {
     auto& s = S();
     if (!s.inited) return;
+    for (hooks::HookId id : s.hookIds) hooks::Remove(id);
+    s.hookIds.clear();
     if (s.ticker) {
         gamethread::RemoveTicker(s.ticker);
         s.ticker = 0;

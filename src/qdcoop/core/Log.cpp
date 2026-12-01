@@ -1,6 +1,5 @@
 #include "qdcoop/core/Log.h"
 
-#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
 #include <atomic>
@@ -13,14 +12,21 @@
 #include <share.h>
 
 namespace qd::log {
+#if QD_DEV
+std::atomic<Level> g_minLevel{Level::Debug};
+#else
+std::atomic<Level> g_minLevel{Level::Info};    // release: never below info
+#endif
 namespace {
+// Dev builds flush every line: the lab rig reads the log as it is written and waits for specific info lines.
+#if QD_DEV
+constexpr uint64_t kFlushMs = 0;
+#else
+constexpr uint64_t kFlushMs = 250;
+#endif
 std::mutex g_mutex;
 FILE*      g_file = nullptr;
-#if QD_DEV
-Level      g_min = Level::Debug;
-#else
-Level      g_min = Level::Info;    // release: never below info
-#endif
+uint64_t   g_lastFlushMs = 0;   // under g_mutex
 std::atomic<void (*)(Level, const char*, const std::string&)> g_sink{nullptr};
 
 const char* LevelName(Level l) {
@@ -56,22 +62,17 @@ void Init(const std::wstring& filePath) {
     g_file = _wfsopen(filePath.c_str(), L"wb", _SH_DENYWR);
 }
 
-void Shutdown() {
-    std::lock_guard lock(g_mutex);
-    if (g_file) { fclose(g_file); g_file = nullptr; }
-}
-
 void SetMinLevel(Level level) {
 #if !QD_DEV
     if (level < Level::Info) level = Level::Info;
 #endif
-    g_min = level;
+    g_minLevel.store(level, std::memory_order_relaxed);
 }
 
 void SetSink(void (*sink)(Level, const char*, const std::string&)) { g_sink = sink; }
 
 void Write(Level level, const char* tag, const std::string& message) {
-    if (level < g_min) return;
+    if (!Enabled(level)) return;
     const auto now = std::chrono::system_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
     const std::time_t t = std::chrono::system_clock::to_time_t(now);
@@ -82,12 +83,20 @@ void Write(Level level, const char* tag, const std::string& message) {
                   static_cast<long long>(ms), LevelName(level), tag ? tag : "-");
     std::string line = std::string(head) + message + "\n";
 
+    // Debug / info lines stay in the CRT buffer (one ordered stream, so the file order is unchanged); the buffer is
+    // flushed by the first line written kFlushMs or more after the last flush. A warning or an error flushes at once
+    // and goes to the debugger too, so a crash right after one still leaves it (and what led to it) in the log.
+    const bool urgent = level >= Level::Warn;
     {
         std::lock_guard lock(g_mutex);
-        OutputDebugStringA(line.c_str());
+        if (urgent) OutputDebugStringA(line.c_str());
         if (g_file) {
             fwrite(line.data(), 1, line.size(), g_file);
-            fflush(g_file);
+            const uint64_t nowMs = GetTickCount64();
+            if (urgent || nowMs - g_lastFlushMs >= kFlushMs) {
+                fflush(g_file);
+                g_lastFlushMs = nowMs;
+            }
         }
     }
     if (auto sink = g_sink.load()) sink(level, tag, message);

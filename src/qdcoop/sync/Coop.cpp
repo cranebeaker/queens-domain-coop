@@ -17,6 +17,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -51,7 +52,8 @@ struct Hub {
     uint8_t localSlot = 0;          // valid when host/idle (always 0) or client after Welcome
     bool    welcomed = false;       // client: Welcome received for the current connection
 
-    std::unordered_map<uint8_t, std::vector<Handler>> handlers;
+    // a deque: a handler may register another handler while it runs, and push_back keeps the running one in place
+    std::unordered_map<uint8_t, std::deque<Handler>> handlers;
     std::function<void()> onStarted, onEnded;
     std::vector<std::function<void(const Member&, bool)>> memberListeners;
     bool wasInSession = false;
@@ -172,9 +174,29 @@ void RelayToClients(uint8_t exceptSlot, net::Channel ch, const std::vector<uint8
 void Dispatch(net::MsgType type, uint8_t fromSlot, const uint8_t* data, size_t size) {
     auto it = H().handlers.find(static_cast<uint8_t>(type));
     if (it == H().handlers.end()) return;
-    auto list = it->second;   // copy: a handler may register another handler
-    for (auto& fn : list)
-        if (fn) fn(fromSlot, data, size);
+    // no copy per packet: handlers added meanwhile go to the end (deque: the others stay where they are) and only
+    // see the next packet, as with the copy this replaced
+    std::deque<Handler>& list = it->second;
+    const size_t n = list.size();
+    for (size_t i = 0; i < n; ++i)
+        if (list[i]) list[i](fromSlot, data, size);
+}
+
+// A client's message that names its sender (PlayerState / PlayerEvent): never trust the slot it claims, then pass it
+// on to the other clients and to our own handlers.
+template <class M>
+void HostRelaySlotted(const net::Packet& p, net::MsgType type, uint8_t slot) {
+    M m;
+    if (!net::Decode(p.data.data(), p.data.size(), m)) return;
+    if (m.slot != slot) {
+        m.slot = slot;
+        auto fixed = net::Encode(m);
+        RelayToClients(slot, p.channel, fixed);
+        Dispatch(type, slot, fixed.data(), fixed.size());
+    } else {
+        RelayToClients(slot, p.channel, p.data);
+        Dispatch(type, slot, p.data.data(), p.data.size());
+    }
 }
 
 std::optional<uint8_t> FreeSlot() {
@@ -291,34 +313,10 @@ void HostOnPacket(const net::Packet& p, net::MsgType type) {
     const uint8_t slot = *fromSlot;
 
     switch (type) {
-        case net::MsgType::PlayerState: {
-            net::MsgPlayerState s;
-            if (!net::Decode(p.data.data(), p.data.size(), s)) return;
-            if (s.slot != slot) {   // never trust the slot a client claims
-                s.slot = slot;
-                auto fixed = net::Encode(s);
-                RelayToClients(slot, p.channel, fixed);
-                Dispatch(type, slot, fixed.data(), fixed.size());
-            } else {
-                RelayToClients(slot, p.channel, p.data);
-                Dispatch(type, slot, p.data.data(), p.data.size());
-            }
-            return;
-        }
-        case net::MsgType::PlayerEvent: {
-            net::MsgPlayerEvent e;
-            if (!net::Decode(p.data.data(), p.data.size(), e)) return;
-            if (e.slot != slot) {
-                e.slot = slot;
-                auto fixed = net::Encode(e);
-                RelayToClients(slot, p.channel, fixed);
-                Dispatch(type, slot, fixed.data(), fixed.size());
-            } else {
-                RelayToClients(slot, p.channel, p.data);
-                Dispatch(type, slot, p.data.data(), p.data.size());
-            }
-            return;
-        }
+        case net::MsgType::PlayerState:
+            return HostRelaySlotted<net::MsgPlayerState>(p, type, slot);
+        case net::MsgType::PlayerEvent:
+            return HostRelaySlotted<net::MsgPlayerEvent>(p, type, slot);
         case net::MsgType::NameChanged: {
             net::MsgNameChanged n;
             if (!net::Decode(p.data.data(), p.data.size(), n)) return;
@@ -901,6 +899,12 @@ const std::array<Member, net::kMaxPlayers>& Members() {
     return H().members;
 }
 
+std::string MemberName(uint8_t slot) {
+    const auto& m = H().members;
+    if (slot < m.size() && m[slot].present && !m[slot].name.empty()) return m[slot].name;
+    return std::string(ui::Tr("name.default")) + std::to_string(slot + 1);
+}
+
 std::optional<uint8_t> LocalSlot() {
     auto& h = H();
     if (IsClientState(CurState())) {
@@ -958,6 +962,10 @@ void Broadcast(net::Channel ch, const std::vector<uint8_t>& bytes) {
     } else {
         SendToHost(ch, bytes);
     }
+}
+
+void RelayExcept(uint8_t exceptSlot, net::Channel ch, const std::vector<uint8_t>& bytes) {
+    if (H().sessionOk && IsHost()) RelayToClients(exceptSlot, ch, bytes);
 }
 
 void SendToSlot(uint8_t slot, net::Channel ch, const std::vector<uint8_t>& bytes) {

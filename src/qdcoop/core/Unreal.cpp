@@ -254,4 +254,22 @@ SDK::UObject* LoadObject(std::string_view fullPath) {
     return obj;
 }
 
+SDK::UObject* FindLiveInstance(SDK::UClass* cls) {
+    if (!cls) return nullptr;
+    auto& objs = SDK::UObject::GObjects;
+    for (int i = 0; i < objs->Num(); ++i) {
+        SDK::UObject* o = objs->GetByIndex(i);
+        if (o && !o->IsDefaultObject() && o->IsA(cls) && IsValid(o)) return o;
+    }
+    return nullptr;
+}
+
+bool CallNoParams(SDK::UObject* obj, const char* fn) {
+    SDK::UFunction* f = obj ? FindFunction(obj, fn) : nullptr;
+    if (!f) return false;
+    alignas(16) uint8_t parms[64] = {};
+    CallFunction(obj, f, parms);
+    return true;
+}
+
 }  // namespace qd::ue

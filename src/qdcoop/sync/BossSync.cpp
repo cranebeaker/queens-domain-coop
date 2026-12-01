@@ -34,15 +34,19 @@
 #include "qdcoop/core/Hooks.h"
 #include "qdcoop/core/Log.h"
 #include "qdcoop/core/Unreal.h"
+#include "qdcoop/core/Util.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/sync/GameQueries.h"
+#include "qdcoop/sync/Reflection.h"
 
-#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace qd::sync {
@@ -193,8 +197,6 @@ constexpr uint64_t CPF_Parm = 0x80, CPF_OutParm = 0x100, CPF_ReturnParm = 0x400;
 // object parameters on the wire
 constexpr uint8_t kRefNone = 0, kRefPlayer = 1, kRefEnemy = 2, kRefComponent = 3, kRefActor = 4, kRefSelf = 5;
 
-double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-
 struct Pending { net::MsgCall m; int fn = -1; };
 
 struct State {
@@ -202,16 +204,22 @@ struct State {
     gamethread::TickerId ticker = 0;
     std::vector<hooks::HookId> hooks;
     std::unordered_map<std::string, int> byPath;           // fnPath -> kFns index
+    std::vector<std::string> names;                        // kFns index -> function name (after the ':')
     int replaying = 0;                                     // depth of received calls being run here
     double encounterReplayAt = 0;                          // last encounter start (kLock) run here for another machine
     int sending = 0;                                       // depth of local table calls (only the outermost is sent)
     std::vector<int> stack;                                // per pre-hook: 1 = counted in `sending`
     int tickHitboxes = 0;                                  // inside an enemy's TickHitboxes
     float poisonIn = 0;
-    std::unordered_map<std::string, double> localAt;       // "<object key>|<fn>" -> last run here on our own (dedupe)
-    std::unordered_map<std::string, double> remoteAt;      // ... -> last run here because another machine sent it
+    std::unordered_map<uint64_t, double> localAt;          // CallKey -> last run here on our own (dedupe)
+    std::unordered_map<uint64_t, double> remoteAt;         // ... -> last run here because another machine sent it
     std::unordered_map<std::string, double> started;       // actor path -> when its kOnce encounter started here
-    std::unordered_map<std::string, SDK::UObject*> actors; // actor path -> live actor (cache)
+    // world-scoped caches (cleared when the world changes)
+    SDK::UWorld* world = nullptr;
+    std::unordered_map<std::string, SDK::UObject*> actors; // actor path -> live actor
+    std::map<std::pair<const void*, int>, SDK::UFunction*> fns;                  // (class, kFns index) -> override
+    std::map<std::pair<const void*, std::string>, SDK::UObject*> components;    // (owner, name) -> component
+    std::unordered_set<SDK::AActor*> poisonOff;            // poison managers already switched off here
     std::vector<net::MsgCall> outbox;
     std::vector<Pending> inbox;
     int sent = 0, run = 0, dropped = 0;
@@ -254,12 +262,10 @@ struct Reader {
     }
 };
 
-std::string FieldType(const SDK::FField* f) { return f && f->ClassPrivate ? ue::ToString(f->ClassPrivate->Name) : std::string(); }
-
 bool IsPlayerLike(SDK::UObject* o) {
     if (!o || !o->IsA(SDK::AActor::StaticClass())) return false;
     if (o == ue::LocalCharacter()) return true;
-    if (o->IsA(SDK::AFS_PlayerChar_C::StaticClass())) return true;
+    if (IsFsPlayer(o)) return true;
     // EnemySync's invisible stand-ins of remote players are plain engine Characters
     return o->Class == SDK::ACharacter::StaticClass();
 }
@@ -295,23 +301,21 @@ bool Marshal(SDK::UFunction* fn, const uint8_t* parms, SDK::AActor* self, bool n
         auto* p = static_cast<SDK::FProperty*>(f);
         if (!(p->PropertyFlags & CPF_Parm) || (p->PropertyFlags & (CPF_OutParm | CPF_ReturnParm))) continue;
         if (!parms) return false;
-        const std::string type = FieldType(f);
+        const refl::Kind kind = refl::KindOf(f);
         const uint8_t* at = parms + p->Offset;
-        if (type == "BoolProperty") {
+        if (kind == refl::Kind::Bool) {
             auto* b = static_cast<SDK::FBoolProperty*>(f);
             w.U8((parms[p->Offset + b->ByteOffset] & b->ByteMask) ? 1 : 0);
-        } else if (type == "IntProperty" || type == "FloatProperty") {
+        } else if (kind == refl::Kind::Int || kind == refl::Kind::Float) {
             w.Raw(at, 4);
-        } else if (type == "ByteProperty" || (type == "EnumProperty" && p->ElementSize == 1)) {
+        } else if (kind == refl::Kind::Byte || (kind == refl::Kind::Enum && p->ElementSize == 1)) {
             w.Raw(at, 1);
-        } else if (type == "NameProperty") {
+        } else if (kind == refl::Kind::Name) {
             w.Str(ue::ToString(*reinterpret_cast<const SDK::FName*>(at)));
-        } else if (type == "StructProperty") {
-            auto* sp = static_cast<SDK::FStructProperty*>(f);
-            const std::string sn = sp->Struct ? ue::Name(sp->Struct) : std::string();
-            if ((sn != "Vector" && sn != "Rotator") || p->ElementSize != 12) return false;
+        } else if (kind == refl::Kind::Struct) {
+            if (!refl::IsVector12(f)) return false;
             w.Raw(at, 12);
-        } else if (type == "ObjectProperty") {
+        } else if (kind == refl::Kind::Object) {
             SDK::UObject* o = nullptr;
             std::memcpy(&o, at, 8);
             WriteRef(w, o, self, noPlayer);
@@ -322,8 +326,7 @@ bool Marshal(SDK::UFunction* fn, const uint8_t* parms, SDK::AActor* self, bool n
     return true;
 }
 
-SDK::UObject* ComponentByName(SDK::AActor* owner, const std::string& name) {
-    if (!owner) return nullptr;
+SDK::UObject* FindComponent(SDK::AActor* owner, const std::string& name) {
     for (SDK::UActorComponent* c : owner->BlueprintCreatedComponents)
         if (c && ue::Name(c) == name) return c;
     for (SDK::UActorComponent* c : owner->InstanceComponents)
@@ -335,6 +338,23 @@ SDK::UObject* ComponentByName(SDK::AActor* owner, const std::string& name) {
             return o;
     }
     return nullptr;
+}
+
+// Hitbox switches name their component several times a second in a fight: found once per (actor, name).
+SDK::UObject* ComponentByName(SDK::AActor* owner, const std::string& name) {
+    if (!owner) return nullptr;
+    auto& cache = S().components;
+    const auto key = std::make_pair(static_cast<const void*>(owner), name);
+    if (auto it = cache.find(key); it != cache.end()) {
+        if (it->second && ue::IsValid(it->second) && it->second->Outer == owner) return it->second;
+        cache.erase(it);
+    }
+    SDK::UObject* o = FindComponent(owner, name);
+    if (o) {
+        if (cache.size() > 512) cache.clear();
+        cache.emplace(key, o);
+    }
+    return o;
 }
 
 SDK::UObject* ActorByPath(const std::string& path) {
@@ -357,54 +377,54 @@ bool Unmarshal(SDK::UFunction* fn, const std::vector<uint8_t>& in, SDK::AActor* 
     for (SDK::FField* f = fn->ChildProperties; f; f = f->Next) {
         auto* p = static_cast<SDK::FProperty*>(f);
         if (!(p->PropertyFlags & CPF_Parm) || (p->PropertyFlags & (CPF_OutParm | CPF_ReturnParm))) continue;
-        const std::string type = FieldType(f);
+        const refl::Kind kind = refl::KindOf(f);
         uint8_t* at = parms + p->Offset;
-        if (type == "BoolProperty") {
+        if (kind == refl::Kind::Bool) {
             auto* b = static_cast<SDK::FBoolProperty*>(f);
             uint8_t v = 0;
             if (!r.U8(v)) return false;
             if (v) parms[p->Offset + b->ByteOffset] |= b->ByteMask;
             else parms[p->Offset + b->ByteOffset] &= static_cast<uint8_t>(~b->ByteMask);
-        } else if (type == "IntProperty" || type == "FloatProperty") {
+        } else if (kind == refl::Kind::Int || kind == refl::Kind::Float) {
             uint8_t raw[4];
             if (!r.Raw(raw, 4)) return false;
-            if (type == "FloatProperty") {
+            if (kind == refl::Kind::Float) {
                 float v;
                 std::memcpy(&v, raw, 4);
                 if (!std::isfinite(v)) return false;
             }
             std::memcpy(at, raw, 4);
-        } else if (type == "ByteProperty" || (type == "EnumProperty" && p->ElementSize == 1)) {
+        } else if (kind == refl::Kind::Byte || (kind == refl::Kind::Enum && p->ElementSize == 1)) {
             if (!r.Raw(at, 1)) return false;
-        } else if (type == "NameProperty") {
+        } else if (kind == refl::Kind::Name) {
             std::string n;
             if (!r.Str(n)) return false;
             *reinterpret_cast<SDK::FName*>(at) = ue::MakeName(n);
-        } else if (type == "StructProperty") {
+        } else if (kind == refl::Kind::Struct) {
             float v[3];
             if (!r.Raw(v, 12)) return false;
             for (float x : v)
                 if (!std::isfinite(x)) return false;
             std::memcpy(at, v, 12);
-        } else if (type == "ObjectProperty") {
-            uint8_t kind = 0;
-            if (!r.U8(kind)) return false;
+        } else if (kind == refl::Kind::Object) {
+            uint8_t ref = 0;
+            if (!r.U8(ref)) return false;
             SDK::UObject* o = nullptr;
-            if (kind == kRefPlayer) {
+            if (ref == kRefPlayer) {
                 o = ue::LocalCharacter();
-            } else if (kind == kRefEnemy) {
+            } else if (ref == kRefEnemy) {
                 uint64_t id = 0;
                 if (!r.U64(id)) return false;
                 o = EnemyActorOfId(id);
-            } else if (kind == kRefComponent) {
+            } else if (ref == kRefComponent) {
                 std::string n;
                 if (!r.Str(n)) return false;
                 o = ComponentByName(self, n);
-            } else if (kind == kRefActor) {
+            } else if (ref == kRefActor) {
                 std::string path;
                 if (!r.Str(path)) return false;
                 o = ActorByPath(path);
-            } else if (kind == kRefSelf) {
+            } else if (ref == kRefSelf) {
                 o = self;
             }
             // only hand a Blueprint an object of the class it declared
@@ -420,8 +440,20 @@ bool Unmarshal(SDK::UFunction* fn, const std::vector<uint8_t>& in, SDK::AActor* 
 
 // ------------------------------------------------------------------ local calls
 
-std::string Key(const net::MsgCall& m, int fn) {
-    return (m.target == net::kCallEnemy ? std::to_string(m.enemyId) : m.actorPath) + "|" + std::to_string(fn);
+// One call on one object (dedupe): the enemy id or the actor's path hash, mixed with the table index.
+uint64_t CallKey(const net::MsgCall& m, int fn) {
+    const uint64_t obj = m.target == net::kCallEnemy ? m.enemyId : ue::Fnv1a64(m.actorPath);
+    return obj ^ (static_cast<uint64_t>(fn + 1) * 0x9E3779B97F4A7C15ull);
+}
+
+// The most derived override of table function `idx` on `self`'s class, as a Blueprint call would pick it.
+SDK::UFunction* FunctionFor(SDK::AActor* self, int idx) {
+    auto& s = S();
+    const auto key = std::make_pair(static_cast<const void*>(self->Class), idx);
+    if (auto it = s.fns.find(key); it != s.fns.end() && ue::IsValid(it->second)) return it->second;
+    SDK::UFunction* fn = ue::FindFunction(self, s.names[idx]);
+    if (fn) s.fns[key] = fn;
+    return fn;
 }
 
 net::Vec3f LocalPos() {
@@ -462,8 +494,8 @@ bool OnPre(hooks::CallInfo& ci, int idx) {
                 break;
             }
         }
-        const std::string key = Key(m, idx);
-        const double now = Now();
+        const uint64_t key = CallKey(m, idx);
+        const double now = util::NowSec();
         if (f.flags & kDedupe) {
             // this machine already ran it because another machine sent it: the game's own late call is the same one
             if (auto it = s.remoteAt.find(key); it != s.remoteAt.end() && now - it->second < kDedupeSec) {
@@ -514,15 +546,7 @@ void OnCall(uint8_t fromSlot, const uint8_t* data, size_t size) {
     auto& s = S();
     net::MsgCall m;
     if (!net::Decode(data, size, m)) return;
-    if (coop::IsHost()) {
-        if (fromSlot == 0) return;
-        m.ownerSlot = fromSlot;
-        const std::vector<uint8_t> bytes = net::Encode(m);
-        for (const coop::Member& mem : coop::Members())
-            if (mem.present && !mem.isLocal && mem.slot != fromSlot) coop::SendToSlot(mem.slot, net::Channel::Reliable, bytes);
-    } else if (fromSlot != 0) {
-        return;
-    }
+    if (!coop::AcceptRelayed(fromSlot, m, &net::MsgCall::ownerSlot, net::Channel::Reliable)) return;
     auto it = s.byPath.find(m.fnPath);
     if (it == s.byPath.end()) return;
     const Fn& f = kFns[it->second];
@@ -560,8 +584,8 @@ void Run(const Pending& p) {
     } else {
         self = static_cast<SDK::AActor*>(ActorByPath(m.actorPath));
     }
-    const std::string fnName = m.fnPath.substr(m.fnPath.rfind(':') + 1);
-    if (m.target == net::kCallEnemy && (fnName == "RemovePoison" || fnName == "KillPoisonCircles")) {
+    const std::string& name = s.names[p.fn];
+    if (m.target == net::kCallEnemy && (name == "RemovePoison" || name == "KillPoisonCircles")) {
         RemovePoisonHere(self);   // also when our copy of the boss is dead or already removed
         if (!self) return;
     }
@@ -569,21 +593,20 @@ void Run(const Pending& p) {
         ++s.dropped;
         return;   // not loaded here
     }
-    const std::string key = Key(m, p.fn);
-    const double now = Now();
+    const uint64_t key = CallKey(m, p.fn);
+    const double now = util::NowSec();
     if (f.flags & kDedupe) {   // ran it already: on our own, or for another sender
         if (auto it = s.localAt.find(key); it != s.localAt.end() && now - it->second < kDedupeSec) return;
         if (auto it = s.remoteAt.find(key); it != s.remoteAt.end() && now - it->second < kDedupeSec) return;
     }
     if (f.flags & kOnce) {
         if (auto it = s.started.find(m.actorPath); it != s.started.end() && now - it->second < kOnceSec) {
-            QD_INFO(kTag, "{} on {} from P{}: the encounter already started here, not run again",
-                    m.fnPath.substr(m.fnPath.rfind(':') + 1), ue::Name(self), m.ownerSlot + 1);
+            QD_INFO(kTag, "{} on {} from P{}: the encounter already started here, not run again", name, ue::Name(self),
+                    m.ownerSlot + 1);
             return;
         }
     }
-    const std::string name = m.fnPath.substr(m.fnPath.rfind(':') + 1);
-    SDK::UFunction* fn = ue::FindFunction(self, name);   // the most derived override, as a Blueprint call would
+    SDK::UFunction* fn = FunctionFor(self, p.fn);
     if (!fn) return;
     const size_t size = static_cast<size_t>(fn->Size > 0 ? fn->Size : 0);
     std::vector<uint8_t> parms(size + 16, 0);
@@ -640,8 +663,6 @@ void RefreshPoisonList(SDK::AActor* mgr, SDK::UClass* circleCls) {
     std::memcpy(list, &p.OutActors, sizeof(RawArray));
 }
 
-std::unordered_set<SDK::AActor*>& PoisonOff() { static std::unordered_set<SDK::AActor*> v; return v; }
-
 // The followed boss's copy has no CurrentPoisonManager (only the owner's spawn node sets it), so the owner's
 // RemovePoison does nothing here, and a call that comes after our copy died (or was removed) is not run at all. So
 // here: every pool is switched off the way the owner's KillPoisonCircles does it (each pool's Deactivate: its effect
@@ -672,7 +693,7 @@ void RemovePoisonHere(SDK::AActor* boss) {
             RefreshPoisonList(mgr, circleCls);
             uint8_t parms[16] = {};
             ue::CallFunction(mgr, fn, parms);
-            PoisonOff().insert(mgr);
+            S().poisonOff.insert(mgr);
             ++managers;
         }
     }
@@ -692,19 +713,27 @@ void FollowPoison() {
         RefreshPoisonList(mgr, circleCls);
         // the boss died here: its pools go, as the owner's do (a lost or late RemovePoison never leaves them behind)
         auto* en = static_cast<SDK::AEnemyBase_C*>(mgr->Owner);
-        if (ue::IsValid(en) && en->IsA(SDK::AEnemyBase_C::StaticClass()) && en->bDead && !PoisonOff().count(mgr))
+        if (ue::IsValid(en) && en->IsA(SDK::AEnemyBase_C::StaticClass()) && en->bDead && !S().poisonOff.count(mgr))
             RemovePoisonHere(mgr->Owner);
     }
 }
 
 void Tick(float dt) {
     auto& s = S();
+    if (SDK::UWorld* w = ue::World(); w != s.world) {   // the old world's actors and classes go with it
+        s.world = w;
+        s.actors.clear();
+        s.fns.clear();
+        s.components.clear();
+        s.poisonOff.clear();
+    }
+    // the pools only exist in the Whaleking's fights (Aqua Ruins, Stone Garden)
     if (coop::InSession() && (s.poisonIn -= dt) <= 0) {
         s.poisonIn = 0.5f;
-        FollowPoison();
+        if (EnemyWhalekingHere()) FollowPoison();
     }
     if (!coop::InSession()) {
-        PoisonOff().clear();
+        s.poisonOff.clear();
         s.outbox.clear();
         s.inbox.clear();
         s.localAt.clear();
@@ -719,8 +748,8 @@ void Tick(float dt) {
             coop::Broadcast(net::Channel::Reliable, net::Encode(m));
             const auto it = s.byPath.find(m.fnPath);
             const bool hitbox = it != s.byPath.end() && (kFns[it->second].flags & kBossOnly);
-            if (!hitbox || ++s.sent <= 20 || s.sent % 200 == 0)
-                QD_INFO(kTag, "sent {} ({})", m.fnPath.substr(m.fnPath.rfind(':') + 1),
+            if (it != s.byPath.end() && (!hitbox || ++s.sent <= 20 || s.sent % 200 == 0))
+                QD_INFO(kTag, "sent {} ({})", s.names[it->second],
                         m.target == net::kCallEnemy ? "enemy " + std::to_string(m.enemyId) : m.actorPath);
         }
     }
@@ -731,7 +760,7 @@ void Tick(float dt) {
     }
     for (auto* m : {&s.localAt, &s.remoteAt}) {
         if (m->size() <= 2048) continue;
-        const double now = Now();
+        const double now = util::NowSec();
         for (auto it = m->begin(); it != m->end();) it = now - it->second > kDedupeSec ? m->erase(it) : std::next(it);
     }
 }
@@ -742,7 +771,7 @@ bool BossSyncReplaying() { return S().replaying > 0; }
 
 double BossSyncSinceEncounterReplay() {
     const double at = S().encounterReplayAt;
-    return at > 0 ? Now() - at : 1e9;
+    return at > 0 ? util::NowSec() - at : 1e9;
 }
 
 void BossSyncInit() {
@@ -750,8 +779,10 @@ void BossSyncInit() {
     if (s.inited) return;
     s.inited = true;
     coop::On(net::MsgType::Call, &OnCall);
+    s.names.resize(kFnCount);
     for (int i = 0; i < kFnCount; ++i) {
         s.byPath[kFns[i].path] = i;
+        s.names[i] = std::strrchr(kFns[i].path, ':') + 1;
         s.hooks.push_back(hooks::AddPre(kFns[i].path, [i](hooks::CallInfo& ci) { return OnPre(ci, i); }));
         s.hooks.push_back(hooks::AddPost(kFns[i].path, OnPost));
     }

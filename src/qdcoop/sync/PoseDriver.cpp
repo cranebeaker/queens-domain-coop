@@ -34,15 +34,6 @@ void EnsureBoneNames() {
     g_namesReady = true;
 }
 
-SDK::FTransform IdentityTransform() {
-    SDK::FTransform x{};
-    x.Rotation.X = x.Rotation.Y = x.Rotation.Z = 0;
-    x.Rotation.W = 1;
-    x.Translation = SDK::FVector(0, 0, 0);
-    x.Scale3D = SDK::FVector(1, 1, 1);
-    return x;
-}
-
 // Re-parents every attach child of `from` (except `skip`) onto `to`, same socket name, relative transform kept.
 // Iterates backwards: re-attaching removes the child from from->AttachChildren, which only shifts later indices.
 int MoveChildren(SDK::USceneComponent* from, SDK::USceneComponent* to, const SDK::USceneComponent* skip) {
@@ -62,6 +53,19 @@ int MoveChildren(SDK::USceneComponent* from, SDK::USceneComponent* to, const SDK
 }
 
 }  // namespace
+
+SDK::FTransform MakeTransform(const SDK::FVector& t, const SDK::FVector& s) {
+    SDK::FTransform x{};
+    x.Rotation.X = x.Rotation.Y = x.Rotation.Z = 0;
+    x.Rotation.W = 1;
+    x.Translation = t;
+    x.Scale3D = s;
+    return x;
+}
+SDK::FTransform IdentityTransform() { return MakeTransform(SDK::FVector(0, 0, 0), SDK::FVector(1, 1, 1)); }
+
+PoseDriver::PoseDriver() = default;
+PoseDriver::~PoseDriver() = default;
 
 void SetSourceHideMode(SourceHideMode mode) { g_hideMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed); }
 SourceHideMode GetSourceHideMode() { return static_cast<SourceHideMode>(g_hideMode.load(std::memory_order_relaxed)); }
@@ -153,8 +157,7 @@ void PoseDriver::BlendBase(float seconds) {
     if (!ue::IsValid(poseable_) || !ue::IsValid(source_)) return;
     blendFrom_.resize(allBoneNames_.size());
     for (size_t i = 0; i < allBoneNames_.size(); ++i) {
-        const SDK::FTransform t = source_->GetSocketTransform(ue::MakeName(allBoneNames_[i]),
-                                                              SDK::ERelativeTransformSpace::RTS_Component);
+        const SDK::FTransform t = source_->GetSocketTransform(allBoneNames_[i], SDK::ERelativeTransformSpace::RTS_Component);
         blendFrom_[i] = Xf{{t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W},
                            {t.Translation.X, t.Translation.Y, t.Translation.Z},
                            {t.Scale3D.X, t.Scale3D.Y, t.Scale3D.Z}};
@@ -167,7 +170,7 @@ void PoseDriver::ResolveBones() {
     blendLeft_ = 0.0f;
     {
         const int32_t n = poseable_->GetNumBones();
-        for (int32_t i = 0; i < n && i < 512; ++i) allBoneNames_.push_back(ue::ToString(poseable_->GetBoneName(i)));
+        for (int32_t i = 0; i < n && i < 512; ++i) allBoneNames_.push_back(poseable_->GetBoneName(i));
     }
     struct Entry { int32_t index; Bone bone; };
     Entry found[kBoneCount] = {};
@@ -315,11 +318,9 @@ void PoseDriver::Tick(float dt) {
             a = a * a * (3.0f - 2.0f * a);   // smoothstep
             const size_t n = allBoneNames_.size();
             blendLive_.resize(n);
-            std::vector<SDK::FName> names(n);
             // Read every live transform first: writing a parent changes what a later Get of its children returns.
             for (size_t i = 0; i < n; ++i) {
-                names[i] = ue::MakeName(allBoneNames_[i]);
-                const SDK::FTransform t = poseable_->GetBoneTransformByName(names[i], SDK::EBoneSpaces::ComponentSpace);
+                const SDK::FTransform t = poseable_->GetBoneTransformByName(allBoneNames_[i], SDK::EBoneSpaces::ComponentSpace);
                 blendLive_[i] = Xf{{t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W},
                                    {t.Translation.X, t.Translation.Y, t.Translation.Z},
                                    {t.Scale3D.X, t.Scale3D.Y, t.Scale3D.Z}};
@@ -348,7 +349,7 @@ void PoseDriver::Tick(float dt) {
                 t.Scale3D.X = f.s[0] + (l.s[0] - f.s[0]) * a;
                 t.Scale3D.Y = f.s[1] + (l.s[1] - f.s[1]) * a;
                 t.Scale3D.Z = f.s[2] + (l.s[2] - f.s[2]) * a;
-                poseable_->SetBoneTransformByName(names[i], t, SDK::EBoneSpaces::ComponentSpace);
+                poseable_->SetBoneTransformByName(allBoneNames_[i], t, SDK::EBoneSpaces::ComponentSpace);
             }
         }
     }

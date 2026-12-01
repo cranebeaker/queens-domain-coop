@@ -74,7 +74,8 @@ void VoiceSession::onDatagram(uint8_t fromSlot, const uint8_t* data, size_t size
         return;
     }
     ++stats_.received;
-    rx_.push(f.speaker, f.seq, f.flags, f.payload, f.size);
+    if (forward_.frame) forward_.frame(f.speaker, f.seq, f.flags, f.payload, f.size);
+    else rx_.push(f.speaker, f.seq, f.flags, f.payload, f.size);
     if (cfg_.isHost && clients_ && !FNV_MUT(355)) {   // twin 355: the host plays a guest's voice but never relays it
         Bytes raw(data, data + size);
         for (uint8_t slot : clients_()) {
@@ -86,7 +87,8 @@ void VoiceSession::onDatagram(uint8_t fromSlot, const uint8_t* data, size_t size
 }
 
 void VoiceSession::playerLeft(uint8_t slot) {
-    rx_.forget(slot);
+    if (forward_.left) forward_.left(slot);
+    else rx_.forget(slot);
     limiters_.erase(slot);
 }
 
