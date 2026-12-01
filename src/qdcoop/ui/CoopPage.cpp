@@ -31,6 +31,7 @@
 #include "qdcoop/sync/Look.h"
 #include "qdcoop/ui/I18n.h"
 #include "qdcoop/ui/Overlay.h"
+#include "qdcoop/ui/Umg.h"
 
 #include <Windows.h>
 
@@ -79,29 +80,8 @@ Page& P() {
     return p;
 }
 
-template <class T>
-bool Call(SDK::UObject* obj, const char* fn, T& params) {
-    SDK::UFunction* f = obj ? ue::FindFunction(obj, fn) : nullptr;
-    if (!f) {
-        QD_WARN(kTag, "{} not found on {}", fn, obj ? ue::ClassName(obj) : std::string("null"));
-        return false;
-    }
-    ue::CallFunction(obj, f, &params);
-    return true;
-}
-
-std::wstring Widen(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
-SDK::FText ToText(const std::string& utf8) {
-    const std::wstring w = Widen(utf8);
-    return SDK::UKismetTextLibrary::Conv_StringToText(SDK::FString(w.c_str()));
-}
+using umg::Call;
+using umg::ToText;
 
 SDK::UCommonTextBlock* PlayLabel(SDK::UObject* title) {
     SDK::UClass* cls = SDK::UCommonTextBlock::StaticClass();
@@ -115,20 +95,7 @@ SDK::UCommonTextBlock* PlayLabel(SDK::UObject* title) {
     return nullptr;
 }
 
-void CopyFont(SDK::FSlateFontInfo& f, const SDK::FSlateFontInfo& m, float scale) {
-    // field by field: FSlateFontInfo also holds engine shared pointers that must not be copied
-    f.FontObject = m.FontObject;
-    f.FontMaterial = m.FontMaterial;
-    f.OutlineSettings.OutlineSize = m.OutlineSettings.OutlineSize;
-    f.OutlineSettings.bSeparateFillAlpha = m.OutlineSettings.bSeparateFillAlpha;
-    f.OutlineSettings.bApplyOutlineToDropShadows = m.OutlineSettings.bApplyOutlineToDropShadows;
-    f.OutlineSettings.OutlineMaterial = m.OutlineSettings.OutlineMaterial;
-    f.OutlineSettings.OutlineColor = m.OutlineSettings.OutlineColor;
-    f.TypefaceFontName = m.TypefaceFontName;
-    f.Size = static_cast<int32_t>(std::lround(m.Size * scale));
-    f.LetterSpacing = m.LetterSpacing;
-    f.PixelateConfig = m.PixelateConfig;
-}
+using umg::CopyFont;
 
 // A text block styled like Play Game's label. dim: greyed (information, not a button).
 SDK::UCommonTextBlock* NewText(SDK::UObject* outer, const std::string& text, float scale = 1.0f, bool dim = false,
