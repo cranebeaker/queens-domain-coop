@@ -3,11 +3,6 @@
 
 namespace qd::sync::enemy {
 
-// Follower side of AttackStart. Regular enemies: the attack montage only (their hitboxes are montage notifies, which
-// is enough and was verified in play). Elites and bosses: their own Blueprint attack logic — overridden AttemptAttack,
-// attack actions, BP-driven hitboxes, projectiles — so it runs BP_StartAttackState on our copy, with the game's rand()
-// seeded like the owner's. If that does not start a montage (the BP declined, e.g. a state check), fall back to the
-// plain montage.
 void FadeThreat(Entry& e, double now) {
     if (e.threatAt > 0 && now > e.threatAt) {
         const float k = static_cast<float>(std::pow(0.5, (now - e.threatAt) / kThreatHalfLife));
@@ -24,10 +19,61 @@ void AddThreat(Entry& e, uint8_t slot, float damage) {
     e.threatHitAt = now;
 }
 
-// Owner of a boss: which player it fights. Candidates are the living players within the boss's arena range.
+// 1.6.16 put every enemy near the host on the host, so the owner rules that turned an ordinary enemy to whoever was
+// hitting it (1.6.5) and shared a group out between the players stopped applying: with no damage yet the "most
+// threat" pick was simply the first player, the host, and the client was never attacked (lab: enemy_split, B took
+// 0 hits; aggro_to_hitter). For a host-run ordinary enemy the same rules now pick whom it fights. 0xFF = no change.
+uint8_t OrdinaryPick(Entry& e, const SDK::FVector& pos, double now) {
+    auto& s = S();
+    const uint8_t cur = e.targetSlot;
+    auto usable = [&](const Cand& c) {
+        return c.alive && c.slot < net::kMaxPlayers && (c.slot == s.localSlot || TargetProxy(c.slot, true));
+    };
+    bool curThere = false;
+    for (const Cand& c : s.cands) curThere |= usable(c) && c.slot == cur;
+    // a teammate hitting it while the player it fights has not hit it for kOwnerFightHitSec: it turns to the hitter
+    uint8_t hitter = 0xFF;
+    for (const Cand& c : s.cands)
+        if (usable(c) && now - e.hitAt[c.slot] < kOwnerFightHitSec && (hitter == 0xFF || e.hitAt[c.slot] > e.hitAt[hitter]))
+            hitter = c.slot;
+    if (hitter != 0xFF && hitter != cur && (!curThere || now - e.hitAt[cur] >= kOwnerFightHitSec)) return hitter;
+    if (curThere && (now - e.hitAt[cur] < kHitAggroSec || now - e.targetSince < kOwnerSwitchSec)) return 0xFF;
+    // a fresh or idle enemy: the player with the fewest ordinary enemies on them among those about as close as the
+    // nearest one (kBalanceBandCm), the nearer one on a tie
+    int load[net::kMaxPlayers] = {0, 0, 0, 0};
+    for (const auto& [oid, o] : s.entries)
+        if (&o != &e && o.targetSlot < net::kMaxPlayers && IsMine(oid) && Valid(o.enemy) && !o.enemy->bDead &&
+            !IsBossLike(o, o.enemy) && EngagedLive(o.enemy))
+            ++load[o.targetSlot];
+    const Cand* nearest = nullptr;
+    for (const Cand& c : s.cands)
+        if (usable(c) && (!nearest || Dist(pos, c.pos) < Dist(pos, nearest->pos))) nearest = &c;
+    if (!nearest) return 0xFF;
+    const float dN = Dist(pos, nearest->pos);
+    const Cand* pick = nearest;
+    if (dN <= kBalanceNearCm)
+        for (const Cand& c : s.cands)
+            if (usable(c) && Dist(pos, c.pos) <= dN + kBalanceBandCm &&
+                (load[c.slot] < load[pick->slot] ||
+                 (load[c.slot] == load[pick->slot] && Dist(pos, c.pos) < Dist(pos, pick->pos))))
+                pick = &c;
+    if (!curThere) return pick->slot;
+    return load[cur] - load[pick->slot] >= kBalanceMinGap ? pick->slot : 0xFF;
+}
+
+// Owner of a boss (or of any enemy the host runs): which player it fights. Candidates are the living players within
+// the boss's arena range.
 void ChooseBossTarget(Entry& e, SDK::AEnemyBase_C* en, double now) {
     auto& s = S();
     FadeThreat(e, now);
+    if (e.hostRun && !IsBossLike(e, en)) {
+        const uint8_t pick = OrdinaryPick(e, en->K2_GetActorLocation(), now);
+        if (pick == 0xFF || pick == e.targetSlot) return;
+        e.targetSlot = pick;
+        e.targetSince = now;
+        QD_INFO(kTag, "{:016X} ({}): target -> P{}{}", e.id, ue::Name(en), pick + 1, pick == s.localSlot ? " (here)" : "");
+        return;
+    }
     const SDK::FVector pos = en->K2_GetActorLocation();
     const Cand* best = nullptr;
     const Cand* current = nullptr;
