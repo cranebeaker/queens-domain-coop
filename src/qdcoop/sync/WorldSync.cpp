@@ -11,6 +11,8 @@
 // Wire: MsgWorldFlags. FlagValue::name is a one-letter kind followed by the key:
 //   g<32 hex>  savable actor state        n<name>  named save data        v<path>  save point visited
 //   t<path>    teleporter unlocked        c<path>  last touched checkpoint (value unused)   s<path>  save point id
+//   i<32 hex><item path>  1.6.25: what a key holder holds (SavableActorItems: trident pedestals, book slots); an
+//               empty path is an empty holder. Sent before the holder's own state (g).
 //   x<32 hex>  a loot drop was picked up (its ItemDrops entry went away): everyone removes it
 //   e<n>:<path> event, not state: Blueprint function kMirrored[n] ran on that level object here; every other machine
 //               runs it on its own copy (cutscenes, activation triggers). Never remembered or resent.
@@ -31,6 +33,7 @@
 #include "SDK/SaveFunctions_classes.hpp"
 #include "SDK/SaveFunctions_parameters.hpp"
 #include "SDK/Elevator_Base_classes.hpp"
+#include "SDK/FS_ItemData_classes.hpp"
 
 #include "qdcoop/sync/WorldSync.h"
 #include "qdcoop/sync/Party.h"
@@ -68,6 +71,7 @@ struct Snapshot {
     std::set<std::string>          visited, teleporters;
     std::string                    lastCheckpoint, savePoint;
     std::set<Guid>                 drops;   // ItemDrops keys (loot on the ground that the save remembers)
+    std::map<Guid, std::string>    items;   // SavableActorItems: what a key holder holds ("" = nothing)
 };
 
 struct LiveRef { SDK::ASavableActor_C* actor = nullptr; int index = 0; };
@@ -182,6 +186,10 @@ Snapshot Read(SDK::UFS_SaveSlot_C* s) {
     for (SDK::UFS_LocationData* l : s->UnlockedTeleporters)
         if (auto p = LocPath(l); !p.empty()) o.teleporters.insert(p);
     for (auto& kv : s->ItemDrops) o.drops.insert(ToGuid(kv.Key()));
+    for (auto& kv : s->SavableActorItems) {
+        SDK::UFS_ItemData_C* it = kv.Value();
+        o.items[ToGuid(kv.Key())] = it && ue::IsValid(it) ? ue::PathName(it) : std::string();
+    }
     o.lastCheckpoint = LocPath(s->LastTouchedCheckpoint);
     o.savePoint = LocPath(s->SavePointID);
     return o;
@@ -242,6 +250,99 @@ void CallRestore(SDK::ASavableActor_C* a) {
     if (data->num > guids->num && guids->num >= 0) data->num = guids->num;
 }
 
+// ------------------------------------------------------------------ key holders
+// A savable actor that holds an item: its class has an object variable ContainedKey (AQR_KeyRecepticle_BP, the
+// library's book slots, the memento altar). Its own "Save Data Index to World Save" also writes
+// SavableActorItems[GUID] = ContainedKey, and its restore reads it back. Offset of ContainedKey, or -1.
+int ContainedKeyOffset(SDK::UClass* cls) {
+    static std::unordered_map<const SDK::UClass*, int> cache;
+    if (!cls) return -1;
+    if (auto it = cache.find(cls); it != cache.end()) return it->second;
+    int off = -1;
+    for (SDK::UStruct* st = cls; st && off < 0; st = st->SuperStruct)
+        for (SDK::FField* f = st->ChildProperties; f; f = f->Next)
+            if (f->ClassPrivate && ue::ToString(f->ClassPrivate->Name) == "ObjectProperty" && ue::ToString(f->Name) == "ContainedKey") {
+                off = static_cast<SDK::FProperty*>(f)->Offset;
+                break;
+            }
+    cache[cls] = off;
+    return off;
+}
+SDK::UObject*& ContainedKey(SDK::ASavableActor_C* a, int off) {
+    return *reinterpret_cast<SDK::UObject**>(reinterpret_cast<uint8_t*>(a) + off);
+}
+
+// The holder's own writer stores what it holds only while it holds something: an emptied holder kept its old item in
+// the save, and its restore put it back (and it was sent back to everyone). The entry is overwritten here.
+void SetSavedItem(SDK::UFS_SaveSlot_C* save, const Guid& g, SDK::UObject* item) {
+    if (!save) return;
+    for (auto& kv : save->SavableActorItems)
+        if (ToGuid(kv.Key()) == g) kv.Value() = static_cast<SDK::UFS_ItemData_C*>(item);
+}
+
+// Writes what a key holder holds into the local save and shows it on the loaded holder. Never through the holder's
+// RemoveKey / TryUseKey: those take the item from or give it to this player's inventory (the player who did it has
+// already got or given theirs, and that travels as a shared pickup / a used key). False = try again later.
+bool ApplyHeld(SDK::UFS_SaveSlot_C* save, const Guid& g, const std::string& path) {
+    auto& s = S();
+    SDK::UObject* item = nullptr;
+    if (!path.empty()) {
+        item = ue::LoadObject(path);
+        if (!item || !item->IsA(SDK::UFS_ItemData_C::StaticClass())) {
+            QD_WARN(kTag, "held item {} not found", path);
+            return true;
+        }
+    }
+    // a holder's state is "holds something" (1) or not (0), as its own insert and removal write it: the state entry
+    // (g) that follows says the same
+    const int32_t value = item ? 1 : 0;
+    if (auto it = s.live.find(g); it != s.live.end()) {
+        // every loaded copy: a second one still holding the old item writes it back with the next state it saves
+        bool any = false;
+        for (const LiveRef& r : it->second) {
+            if (r.index != 0 || !ue::IsValid(r.actor)) continue;
+            const int off = ContainedKeyOffset(r.actor->Class);
+            if (off < 0) continue;
+            any = true;
+            SDK::UObject*& held = ContainedKey(r.actor, off);
+            if (held == item) continue;
+            held = item;
+            if (!CallSaveIndex(r.actor, 0, value)) return false;
+            SetSavedItem(save, g, item);
+            CallRestore(r.actor);
+            QD_INFO(kTag, "{} now holds {}", ue::Name(r.actor), path.empty() ? std::string("nothing") : path);
+        }
+        if (any) return true;
+    }
+    // the holder is not loaded here: a loaded holder of any kind writes the entry under this GUID (its writer stores
+    // its own ContainedKey, so that is swapped for the moment too)
+    for (auto& [guid, refs] : s.live) {
+        for (const LiveRef& r : refs) {
+            if (r.index != 0 || !ue::IsValid(r.actor)) continue;
+            const int off = ContainedKeyOffset(r.actor->Class);
+            if (off < 0) continue;
+            auto* guids = reinterpret_cast<RawArray*>(&r.actor->GUIDs);
+            auto* data = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
+            if (guids->num < 1 || data->num < 1) continue;
+            SDK::FGuid& g0 = static_cast<SDK::FGuid*>(guids->data)[0];
+            const SDK::FGuid keepGuid = g0;
+            const SDK::FSavableActorState keepState = static_cast<SDK::FSavableActorState*>(data->data)[0];
+            SDK::UObject*& held = ContainedKey(r.actor, off);
+            SDK::UObject* keepHeld = held;
+            g0 = FromGuid(g);
+            held = item;
+            const bool ok = CallSaveIndex(r.actor, 0, value);
+            if (ok) SetSavedItem(save, g, item);
+            held = keepHeld;
+            static_cast<SDK::FGuid*>(reinterpret_cast<RawArray*>(&r.actor->GUIDs)->data)[0] = keepGuid;
+            data = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
+            if (data->num >= 1) static_cast<SDK::FSavableActorState*>(data->data)[0] = keepState;
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
 // Writes one savable state into the local save and shows it on the loaded actor(s). False = try again later.
 bool ApplyState(const Guid& g, int32_t value) {
     auto& s = S();
@@ -283,6 +384,8 @@ bool ApplyState(const Guid& g, int32_t value) {
     for (auto& [guid, refs] : s.live) {
         for (const LiveRef& r : refs) {
             if (r.index != 0 || !ue::IsValid(r.actor)) continue;
+            // 1.6.25: never a key holder: its writer also stores what it holds under the borrowed GUID
+            if (ContainedKeyOffset(r.actor->Class) >= 0) continue;
             auto* guids = reinterpret_cast<RawArray*>(&r.actor->GUIDs);
             auto* data = reinterpret_cast<RawArray*>(&r.actor->MySaveData);
             if (guids->num < 1 || data->num < 1) continue;
@@ -407,6 +510,11 @@ bool ApplyEntry(SDK::UFS_SaveSlot_C* save, const std::string& name, int32_t valu
             return ApplyState(g, value);
         }
         case 'n': return PerPlayerNamed(key) || ApplyNamed(key, value);
+        case 'i': {
+            Guid g{};
+            if (key.size() < 32 || !ParseGuid(key.substr(0, 32), g)) return true;
+            return ApplyHeld(save, g, key.substr(32));
+        }
         case 'x': {
             Guid g{};
             if (!ParseGuid(key, g)) return true;
@@ -482,6 +590,13 @@ void RunEvent(const std::string& key) {
 // ------------------------------------------------------------------ diff / send
 
 void Flags(const Snapshot& from, const Snapshot* minus, std::vector<net::FlagValue>& out) {
+    for (auto& [g, p] : from.items) {   // before the states: a holder's state restores with what it holds
+        if (minus) {
+            auto it = minus->items.find(g);
+            if (it != minus->items.end() && it->second == p) continue;
+        }
+        out.push_back({GuidKey(g, 'i') + p, 0});
+    }
     for (auto& [g, v] : from.states) {
         if (minus) {
             auto it = minus->states.find(g);
@@ -512,6 +627,7 @@ void Remember(Snapshot& k, const std::string& name, int32_t value) {
     switch (name[0]) {
         case 'g': { Guid g{}; if (ParseGuid(key, g)) k.states[g] = value; break; }
         case 'n': k.named[key] = value; break;
+        case 'i': { Guid g{}; if (key.size() >= 32 && ParseGuid(key.substr(0, 32), g)) k.items[g] = key.substr(32); break; }
         case 'v': k.visited.insert(key); break;
         case 't': k.teleporters.insert(key); break;
         case 'c': k.lastCheckpoint = key; break;
@@ -553,6 +669,7 @@ void Reassert(SDK::UFS_SaveSlot_C* save, const Snapshot& cur, bool onlyMissing) 
             Guid g{};
             if (f.name[0] == 'g' && ParseGuid(key, g) && cur.states.count(g)) continue;
             if (f.name[0] == 'n' && cur.named.count(key)) continue;
+            if (f.name[0] == 'i' && key.size() >= 32 && ParseGuid(key.substr(0, 32), g) && cur.items.count(g)) continue;
             if (f.name[0] == 'c' || f.name[0] == 's') continue;
         }
         if (ApplyEntry(save, f.name, f.value)) ++applied;
@@ -758,7 +875,7 @@ void Tick(float dt) {
     // Reassert has just rewritten it. What still differs now is local progress.
     for (auto& f : changed) Remember(s.known, f.name, f.value);
     SendChunks(changed, false, [](const std::vector<uint8_t>& b) { coop::Broadcast(net::Channel::Reliable, b); });
-    QD_INFO(kTag, "sent {} changed entries", changed.size());
+    QD_INFO(kTag, "sent {} changed entries, first {}", changed.size(), changed.front().name);
 }
 
 void OnMember(const coop::Member& m, bool joined) {

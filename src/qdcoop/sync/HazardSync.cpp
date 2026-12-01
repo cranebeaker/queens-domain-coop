@@ -377,6 +377,13 @@ void ScanDrops(double now) {
             s.knownDrops[a] = true;
             continue;
         }
+        // a pickup the game hands over through the world, never loot: a weapon that evolves (WeaponEvoAnimation
+        // spawns the new weapon at the player and grants it from there), a reward an enemy or NPC gives. Next to a
+        // kill it was sent as that enemy's loot, and the evolved weapon lay on the ground for everyone else.
+        if (static_cast<SDK::ACoreItemPickupActor_C*>(a)->TransientPickup) {
+            s.knownDrops[a] = true;
+            continue;
+        }
         // spawned at run time: "<Class>_C_<number>". Pickups placed in a level ("Herb_Item_BP_2") that stream in
         // near a kill are not its loot.
         if (ue::Name(a).rfind(ue::Name(a->Class) + "_", 0) != 0) {

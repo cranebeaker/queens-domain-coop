@@ -228,6 +228,7 @@ State& S() {
 void NoteBigMoment();   // autosave, below
 void AddChatLine(const std::string& who, const std::string& text, bool self);   // text chat, below
 void SendChat(std::string text);
+std::string ShortItemName(const std::string& path);   // inventory view, below
 void HostSaveNow(uint8_t askedBy);
 
 bool IsFsPlayer(const SDK::UObject* o) {
@@ -1395,14 +1396,65 @@ constexpr const char* kCoinItem = "/Game/Items/Treasure/Coins/Coin.Coin";
 
 bool Shared(const SDK::UFS_ItemData_C* item, const std::string& path) {
     if (!item || item->Consumable || path == kCoinItem) return false;
-    // 1.6.18: keys and quest items are one of a kind in the world (a trident key opens one gate, an egg goes to one
-    // NPC): whoever picks one up has the only one (play test: "the whole point of those puzzles is there is only one").
-    // Still shared from that folder: what unlocks something for each player (shop unlocks, the knife belt, the
-    // scientist's weapon upgrades).
-    if (path.find("/Items/KeyItems/") != std::string::npos)
-        return path.find("/ShopProgressionKey/") != std::string::npos || path.find("/KnifeBelt/") != std::string::npos ||
-               path.find("/ScientistUpgrades/") != std::string::npos || path.find("WeaponUpgradeUnlock") != std::string::npos;
+    // 1.6.25: keys and quest items are shared again (1.6.18 to 1.6.24 kept them with whoever picked them up): everyone
+    // gets one, and using one up (a slot, a door, an NPC) takes it from everyone (SpentKey, OnKeyConsumed).
     return true;
+}
+
+// 1.6.25: a key item that leaves the game when it is used (put in a slot or a door, handed to an NPC): when one
+// player uses theirs, everyone else gives theirs up too. Not what unlocks something for each player (shop unlocks,
+// the knife belt, the scientist's weapon upgrades).
+bool SpentKey(const std::string& path) {
+    if (path.find("/Items/KeyItems/") == std::string::npos) return false;
+    return path.find("/ShopProgressionKey/") == std::string::npos && path.find("/KnifeBelt/") == std::string::npos &&
+           path.find("/ScientistUpgrades/") == std::string::npos && path.find("WeaponUpgradeUnlock") == std::string::npos;
+}
+
+// The game used up items from the local inventory (TryConsumingItemFromInventory). A key: everyone else's copy goes.
+// What went is counted before and after the call (its Success out-parameter is not filled in yet when a Blueprint
+// caller's post hook runs).
+std::vector<std::pair<std::string, int>> g_consuming;   // nested calls: path, count before
+std::string ConsumedPath(hooks::CallInfo& ci) {
+    if (g_giving || !ci.params || !coop::InSession() || WorldSyncReplaying() || BossSyncReplaying()) return {};
+    auto* p = static_cast<SDK::Params::SaveFunctions_C_TryConsumingItemFromInventory*>(ci.params);
+    const std::string path = ue::ToString(p->Item.ObjectID.AssetPathName);
+    if (path.empty() || path.size() > net::kMaxItemPathBytes || !SpentKey(path)) return {};
+    return path;
+}
+bool OnKeyConsumePre(hooks::CallInfo& ci) {
+    const std::string path = ConsumedPath(ci);
+    g_consuming.push_back({path, path.empty() ? 0 : CountOf(path)});
+    return false;
+}
+void OnKeyConsumed(hooks::CallInfo&) {
+    if (g_consuming.empty()) return;
+    const auto [path, before] = g_consuming.back();
+    g_consuming.pop_back();
+    if (path.empty()) return;
+    const int used = before - CountOf(path);
+    if (used <= 0) return;
+    net::MsgParty m;
+    m.kind = net::PartyKind::KeyUsed;
+    m.toSlot = net::kPartyAll;
+    m.items.push_back({path, used});
+    Send(std::move(m));
+    QD_INFO(kTag, "used up {} x{}: everyone else gives theirs up", path, used);
+}
+
+void ReceiveKeyUsed(const net::MsgParty& m) {
+    for (const auto& it : m.items) {
+        if (!SpentKey(it.path)) continue;
+        const int n = std::min(std::max(it.count, 1), CountOf(it.path));
+        if (n <= 0) {
+            QD_INFO(kTag, "{} used up {}: none here", NameOf(m.fromSlot), it.path);
+            continue;
+        }
+        g_giving = true;
+        const bool ok = TakeItem(it.path, n);
+        g_giving = false;
+        QD_INFO(kTag, "{} used up {}: ours went too (x{}){}", NameOf(m.fromSlot), it.path, n, ok ? "" : " FAILED");
+        if (ok) ui::Toast(ui::TrF("party.key_used", ShortItemName(it.path), NameOf(m.fromSlot)), ui::ToastKind::Info, 3.0f);
+    }
 }
 bool OneOfAKind(const SDK::UFS_ItemData_C* item) {
     return item->Unstackable;   // a stack (daggers) shares its amount
@@ -1851,6 +1903,7 @@ void OnParty(uint8_t dispatchSlot, const uint8_t* data, size_t size) {
     }
     if (m.fromSlot == *local) return;
     if (m.kind == net::PartyKind::Gift) return ReceiveGift(m);
+    if (m.kind == net::PartyKind::KeyUsed) return ReceiveKeyUsed(m);
 
     auto& s = S();
     switch (m.kind) {
@@ -2752,6 +2805,50 @@ void PartyDebug(const std::string& args) {
     else if (cmd == "hold") { int v = 1; in >> v; s.forceHold = v != 0; }
     else if (cmd == "save") { PartySaveNow(); }        // the Save now button
     else if (cmd == "subs") { QD_INFO(kTag, "subtitles: {}", ui::DescribeSubtitles()); }   // the chat lines on the screen
+    else if (cmd == "grant") {                         // grant <item path> [n]: the game gives this player an item (shared as usual)
+        std::string path;
+        int n = 1;
+        in >> path >> n;
+        SDK::UObject* cdo = SaveFunctions();
+        if (!path.empty() && cdo && ue::LoadObject(path) && LocalPlayer()) {
+            SDK::Params::SaveFunctions_C_AddItemToInventory p{};
+            SetSoft(p, path);
+            p.Count = std::max(1, n);
+            p.__WorldContext = LocalPlayer();
+            Call(cdo, "AddItemToInventory", p);
+            QD_INFO(kTag, "dev: granted {} x{} (now {})", path, p.Count, CountOf(path));
+        }
+    }
+    else if (cmd == "count") {                         // count <item path>: how many this player has
+        std::string path;
+        in >> path;
+        QD_INFO(kTag, "dev: {} x{}", path, CountOf(path));
+    }
+    else if (cmd == "usekey") {                        // usekey <actor name> <item path>: what the key menu does (TryUseKey)
+        std::string name, path;
+        in >> name >> path;
+        SDK::UObject* item = ue::LoadObject(path);
+        SDK::AActor* target = nullptr;
+        auto& objs = SDK::UObject::GObjects;
+        for (int i = 0; i < objs->Num() && !target; ++i) {
+            SDK::UObject* o = objs->GetByIndex(i);
+            if (o && !o->IsDefaultObject() && o->IsA(SDK::AActor::StaticClass()) && ue::Name(o) == name && ue::IsValid(o))
+                target = static_cast<SDK::AActor*>(o);
+        }
+        SDK::UFunction* fn = target ? ue::FindFunction(target, "TryUseKey") : nullptr;
+        if (!item || !fn) {
+            QD_WARN(kTag, "dev: usekey: {} / TryUseKey / {} not found", name, path);
+        } else {
+            std::vector<uint8_t> parms(1024, 0);   // TryUseKey's parameters and locals fit
+            for (SDK::FField* f = fn->ChildProperties; f; f = f->Next)
+                if (f->ClassPrivate && ue::ToString(f->ClassPrivate->Name) == "ObjectProperty") {
+                    *reinterpret_cast<SDK::UObject**>(parms.data() + static_cast<SDK::FProperty*>(f)->Offset) = item;
+                    break;
+                }
+            ue::CallFunction(target, fn, parms.data());
+            QD_INFO(kTag, "dev: TryUseKey({}) on {}; now x{}", path, name, CountOf(path));
+        }
+    }
     else if (cmd == "chat") {                          // chat <text>: a chat line, as if typed
         std::string rest;
         std::getline(in, rest);
@@ -2801,6 +2898,8 @@ void PartyInit() {
     s.hooks.push_back(hooks::AddPost(kFnRestButton, [](hooks::CallInfo& ci) { OnMenuButton(ci, false); }));
     s.hooks.push_back(hooks::AddPost(kFnSaveButton, [](hooks::CallInfo& ci) { OnMenuButton(ci, true); }));
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:AddItemToInventory", OnItemAdded));
+    s.hooks.push_back(hooks::AddPre("/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:TryConsumingItemFromInventory", OnKeyConsumePre));
+    s.hooks.push_back(hooks::AddPost("/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:TryConsumingItemFromInventory", OnKeyConsumed));
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/SaveSystem/SaveFunctions.SaveFunctions_C:SaveGameToDisk", OnGameSaved));
     s.hooks.push_back(hooks::AddPost("/Game/Blueprints/ItemPickupAnimationComp.ItemPickupAnimationComp_C:StartPickupPause", OnPickupPauseStart));
     s.hooks.push_back(hooks::AddPre("/Game/Blueprints/ItemPickup_Base.ItemPickup_Base_C:Interact",

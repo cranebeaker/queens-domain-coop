@@ -8,7 +8,7 @@
 
 namespace qd::net {
 
-constexpr uint16_t kProtocolVersion = 15;   // v15: Character versions, Where/Here; v14: Voice (proximity chat); v13: Look (avatar head); v12: Character (host keeps friends' characters); v11: Party Gift (shared items); v10: Lobby (waiting room: ready up, the host's save start); v9: HpScale carries enemy damage (difficulty); v8: Party (revive, party rest, trading); v7: Call (boss / arena Blueprint calls); v6: WorldFlags in use, Hazard; v5: EnemyBlob, EnemyEvent Interacted (v4: Woke/CustomAttack, EnemyState flag bit4)
+constexpr uint16_t kProtocolVersion = 16;   // v16: key items shared again, KeyUsed, WorldFlags i<guid><item> (what a key holder holds); v15: Character versions, Where/Here; v14: Voice (proximity chat); v13: Look (avatar head); v12: Character (host keeps friends' characters); v11: Party Gift (shared items); v10: Lobby (waiting room: ready up, the host's save start); v9: HpScale carries enemy damage (difficulty); v8: Party (revive, party rest, trading); v7: Call (boss / arena Blueprint calls); v6: WorldFlags in use, Hazard; v5: EnemyBlob, EnemyEvent Interacted (v4: Woke/CustomAttack, EnemyState flag bit4)
 constexpr int      kMaxPlayers = 4;
 constexpr size_t   kMaxNameBytes = 72;    // UTF-8, 24 CJK chars
 constexpr size_t   kMaxItemPathBytes = 256;   // MsgEquip::itemPath
@@ -171,6 +171,8 @@ enum class PartyKind : uint8_t {
     Saved = 5,   // 1.6.11, host -> everyone: the host's game was just saved; friends save their character now
     Chat = 6,    // 1.6.24: a text chat line (text, at most kMaxPartyText bytes)
     TradeRequest = 10, TradeAccept, TradeDecline, TradeCancel, TradeOffer, TradeConfirm, TradeCommit, TradeDone,
+    KeyUsed = 21,   // 1.6.25: the sender used up key items (a slot, a door, an NPC took them): items = what; everyone
+                    // gives up as many of theirs (keys are shared: everyone got one when it was picked up)
     Gift = 20,   // the sender got items (picked up, from an NPC, a chest, an altar...; never bought): items = what
 };
 constexpr uint8_t kPartyAll = 0xFF;
