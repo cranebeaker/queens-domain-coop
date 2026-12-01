@@ -71,9 +71,11 @@ void DebugDescribe(Entry& e) {
     SDK::AEnemyBase_C* en = e.enemy;
     const SDK::FVector p = en->K2_GetActorLocation();
     SDK::UAnimMontage* m = en->GetCurrentMontage();
-    QD_INFO("edbg", "E {:016X} {} owner=P{} mine={} hp={:.0f}/{:.0f} state={} sub={} trap={} dead={} ctrl={} aiOff={} boss={} "
+    QD_INFO("edbg", "E {:016X} {} owner=P{} tgt={} mine={} hp={:.0f}/{:.0f} state={} sub={} trap={} dead={} ctrl={} aiOff={} boss={} "
                     "bar={} tier={} pos=({:.0f},{:.0f},{:.0f}) montage={}",
-            e.id, ue::ClassName(en), OwnerOf(e.id).slot + 1, IsMine(e.id) ? 1 : 0, en->HP, QueryMaxHp(en),
+            e.id, ue::ClassName(en), OwnerOf(e.id).slot + 1,
+            e.targetSlot < net::kMaxPlayers ? "P" + std::to_string(e.targetSlot + 1) : std::string("-"),
+            IsMine(e.id) ? 1 : 0, en->HP, QueryMaxHp(en),
             en->CurrentStateIndex, en->CurrentSubState, en->InTrapMode ? 1 : 0, en->bDead ? 1 : 0, e.controlled ? 1 : 0,
             en->bIsAIDisabled ? 1 : 0, IsBossLike(e, en) ? 1 : 0, e.bossBar ? 1 : 0, TierOf(en), p.X, p.Y, p.Z,
             Valid(m) ? ue::Name(m) : std::string("-"));
