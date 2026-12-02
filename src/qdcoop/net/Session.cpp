@@ -786,7 +786,12 @@ bool Session::Init(const SessionConfig& cfg) {
     } else {
 #if QD_DEV
         d.api = nullptr;
-        d.transport = CreateUdpTransport(0);
+        // -qdcoop-udp-client-port=N: the lab's client binds a fixed port, so its peer id (address + port) stays the
+        // same across a rejoin the way a SteamID does (the host keeps a friend's character under that id)
+        uint16_t clientPort = 0;
+        if (const wchar_t* f = wcsstr(GetCommandLineW(), L"-qdcoop-udp-client-port="))
+            clientPort = static_cast<uint16_t>(_wtoi(f + wcslen(L"-qdcoop-udp-client-port=")));
+        d.transport = CreateUdpTransport(clientPort);
         if (!d.transport->Init()) {
             d.transport.reset();
             d.lastError = "UDP transport init failed";
