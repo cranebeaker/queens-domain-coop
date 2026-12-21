@@ -268,7 +268,9 @@ std::map<std::string, double> g_giftedPickups;  // pickups a teammate took and s
 // host's own pickups are checked against the same list. One pickup is one item, however close together two players
 // grab it.
 struct PendingClaim { std::string path; int count = 0; double at = 0; };
-std::map<std::string, PendingClaim> g_pendingClaims;   // friend: claims waiting for the host's answer
+// friend: claims waiting for the host's answer, oldest first. One pickup can give several items (a belt with its
+// daggers): each is a claim of its own under the same key, and the host answers each one.
+std::multimap<std::string, PendingClaim> g_pendingClaims;
 std::map<std::string, uint8_t> g_claims;               // host: pickup key -> the slot that has it
 constexpr double kClaimWaitSec = 4.0;                   // no answer this long (an older host): shared anyway
 
@@ -406,7 +408,7 @@ void OnItemAdded(hooks::CallInfo& ci) {
             }
             if (local) g_claims[pickupKey] = *local;
         } else {
-            g_pendingClaims[pickupKey] = {path, count, tNow};
+            g_pendingClaims.emplace(pickupKey, PendingClaim{path, count, tNow});
             net::MsgParty c;
             c.kind = net::PartyKind::Gift;
             c.toSlot = 0;
@@ -463,8 +465,8 @@ void ReceiveGift(const net::MsgParty& m) {
         return;
     }
     if (arg == GiftArg::ClaimYours || arg == GiftArg::ClaimTaken) {   // friend: the host's answer to a claim
-        auto pc = g_pendingClaims.find(m.text);
-        if (pc == g_pendingClaims.end()) return;
+        auto pc = g_pendingClaims.lower_bound(m.text);   // the oldest claim of this pickup
+        if (pc == g_pendingClaims.end() || pc->first != m.text) return;
         const PendingClaim claim = pc->second;
         g_pendingClaims.erase(pc);
         if (arg == GiftArg::ClaimYours) {
