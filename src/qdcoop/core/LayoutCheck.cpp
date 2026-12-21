@@ -264,8 +264,10 @@ constexpr Type kTypes[] = {
 };
 #undef QD_T
 
-// Blueprint variable names can have spaces ("My Save"); the SDK headers spell those with '_'.
+// A variable's name as the SDK headers spell it: only what follows the last '/' ("Drop BP / Fallback Visual BP" is
+// _Fallback_Visual_BP there), and '_' for spaces and the like ("My Save" is My_Save).
 std::string Plain(std::string s) {
+    if (const size_t slash = s.rfind('/'); slash != std::string::npos) s.erase(0, slash + 1);
     for (char& c : s)
         if (!std::isalnum(static_cast<unsigned char>(c))) c = '_';
     return s;
