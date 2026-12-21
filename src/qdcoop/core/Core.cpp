@@ -1,6 +1,7 @@
 #include "qdcoop/core/Core.h"
 
 #include "qdcoop/core/EngineOffsets.h"
+#include "qdcoop/core/LayoutCheck.h"
 
 #include "qdcoop/core/Config.h"
 #include "qdcoop/core/Guard.h"
@@ -121,7 +122,11 @@ DWORD WINAPI InitThread(LPVOID) {
         QD_ERROR(kTag, "hook installation failed; {} stays inactive", kModName);
         return 0;
     }
-    FlushReadyHandlers();
+    // Nothing of the mod runs (no hook callback, no write) until the game's layout is known to fit.
+    gamethread::Post([] {
+        if (LayoutMatches()) FlushReadyHandlers();
+        else ReportLayoutMismatch();
+    });
     QD_INFO(kTag, "core ready");
 
     // Diagnostic: confirm the game-thread pump actually runs (wrong main-thread id would silently stall everything).

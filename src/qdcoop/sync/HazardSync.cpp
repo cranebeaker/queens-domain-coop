@@ -12,6 +12,7 @@
 #include "SDK/QueensDomain_classes.hpp"
 #include "SDK/SavableActor_classes.hpp"
 #include "SDK/CoreItemPickupActor_classes.hpp"
+#include "SDK/SpawnItemDrop_parameters.hpp"
 #include "SDK/FBAttributes_structs.hpp"
 
 #include "qdcoop/sync/HazardSync.h"
@@ -104,8 +105,8 @@ constexpr const char* kLocalOnly[] = {
     "/Game/Enemies/WhaleKing/FishSpawnProjectile.FishSpawnProjectile_C",
     "/Game/Enemies/Golem/Golem_Rock_Projectile.Golem_Rock_Projectile_C",
 };
-constexpr size_t kDropperOffset = 0x90;   // SpawnItemDrop_C_TrySpawningItem::Dropper
-constexpr size_t kLocationOffset = 0x70;  // SpawnItemDrop_C_TrySpawningItem::Location
+constexpr size_t kDropperOffset = offsetof(SDK::Params::SpawnItemDrop_C_TrySpawningItem, Dropper);
+constexpr size_t kLocationOffset = offsetof(SDK::Params::SpawnItemDrop_C_TrySpawningItem, Location);
 constexpr double kRollWindowSec = 4.0;     // a drop pickup this soon after a roll ...
 constexpr float  kRollRadiusCm = 600.0f;   // ... and this close to where it was rolled belongs to it
 
