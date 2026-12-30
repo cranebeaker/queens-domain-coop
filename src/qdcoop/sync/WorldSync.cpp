@@ -52,6 +52,7 @@
 #include "qdcoop/core/Util.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/GameQueries.h"
+#include "qdcoop/sync/Reflection.h"
 
 #include <algorithm>
 #include <array>
@@ -121,8 +122,10 @@ struct State {
     std::set<Guid> taken;                // loot drops picked up by anyone this session
     std::set<Guid> dropsSeen;            // ItemDrops keys at the last poll (same save object)
     std::vector<std::string> eventsOut;  // mirrored events that ran here, sent by the ticker
+    std::string pendingChefEvent;        // ChefCrowEventScript:SetUpEvent deferred until 100_GR streams in & begins play
     double   quietUntil = 0;             // no mirrored events before this (a save or world is being restored)
     bool replaying = false;              // inside a mirrored event received from another machine
+    bool replayingChef = false;          // inside a replayed ChefCrowEventScript Activate / EndEvent (anti-echo)
     std::vector<SDK::ASavableActor_C*> heldRestores;   // lifts mid-ride: their restore waits until they stop
     // game over: the whole party went down. The next reload is the host's save for everyone, not the shared world.
     bool   wiped = false;
@@ -624,19 +627,121 @@ bool ApplyEntry(SDK::UFS_SaveSlot_C* save, const std::string& name, int32_t valu
 // the machine whose player caused them ("player 0" walked into the trigger, the boss the host runs died, the player
 // talked to an NPC); the others run them on their own copy. Their lasting results (one-shot flags, story counters)
 // are save data and travel the normal way.
-constexpr const char* kMirrored[] = {
+constexpr uint8_t kMirrorChefStart = 1 << 0;
+constexpr uint8_t kMirrorChefEnd   = 1 << 1;
+
+struct MirroredEvent {
+    const char* path;
+    uint8_t flags = 0;
+};
+
+constexpr MirroredEvent kMirrored[] = {
     // a trigger volume fires its targets: ambush spawners, gates, lifts, music, arena locks
-    "/Game/Blueprints/ActivationTrigger.ActivationTrigger_C:DoTrigger",
+    {"/Game/Blueprints/ActivationTrigger.ActivationTrigger_C:DoTrigger"},
     // a cutscene starts (ritual, Sipeha transition, the four endings): it plays for everyone
-    "/Game/Cutscenes/CutsceneManagerBase.CutsceneManagerBase_C:BeginCutscene",
+    {"/Game/Cutscenes/CutsceneManagerBase.CutsceneManagerBase_C:BeginCutscene"},
     // 1.6.5: a lift lever is pulled: the lift rides on every machine (only its saved end state was shared before, and
     // restoring that put the platform straight at the end for everyone but the player who pulled it)
-    "/Game/Blueprints/Elevator/ElevatorLever.ElevatorLever_C:TryPullLever",
+    {"/Game/Blueprints/Elevator/ElevatorLever.ElevatorLever_C:TryPullLever"},
     // a pot breaks: pots are not saved (they come back after a rest), so the break itself is shared; its loot is
     // rolled where it was broken and arrives as a drop (HazardSync skips the roll during a replay)
-    "/Game/Props/Pots/Pot_Base.Pot_Base_C:Break",
+    {"/Game/Props/Pots/Pot_Base.Pot_Base_C:Break"},
+    // Chef Gagi's crow dropoff event in 100_GR: FirstTimeTrigger gates SetUpEvent on DidRecentlyTeleport(), so a
+    // teammate who walked in or arrived outside the 2 s window would otherwise never see Chef Gagi and his bird.
+    // FullyEndEventImmediately is omitted: one player teleporting away must not cancel the event for others.
+    {"/Game/Blueprints/ChefCrowEvent/ChefCrowEventScript.ChefCrowEventScript_C:SetUpEvent", kMirrorChefStart},
+    {"/Game/Blueprints/ChefCrowEvent/ChefCrowEventScript.ChefCrowEventScript_C:EndEvent", kMirrorChefEnd},
 };
 constexpr size_t kMirroredCount = sizeof(kMirrored) / sizeof(kMirrored[0]);
+
+constexpr uint64_t CPF_Parm = 0x80, CPF_OutParm = 0x100, CPF_ReturnParm = 0x400;
+
+bool ReadBoolProp(const SDK::UObject* obj, const refl::BoolBit& bit) {
+    return (reinterpret_cast<const uint8_t*>(obj)[bit.offset] & bit.mask) != 0;
+}
+void WriteBoolProp(SDK::UObject* obj, const refl::BoolBit& bit, bool value) {
+    uint8_t& b = reinterpret_cast<uint8_t*>(obj)[bit.offset];
+    if (value) b |= bit.mask;
+    else b &= static_cast<uint8_t>(~bit.mask);
+}
+
+SDK::UObject* ReadObjectProp(SDK::UObject* obj, std::string_view name) {
+    if (!obj || !obj->Class) return nullptr;
+    for (SDK::UStruct* st = obj->Class; st; st = st->SuperStruct)
+        for (SDK::FField* f = st->ChildProperties; f; f = f->Next)
+            if (refl::KindOf(f) == refl::Kind::Object && ue::ToString(f->Name) == name) {
+                SDK::UObject* out = nullptr;
+                std::memcpy(&out, reinterpret_cast<const uint8_t*>(obj) + static_cast<SDK::FProperty*>(f)->Offset, sizeof(out));
+                return out;
+            }
+    return nullptr;
+}
+
+// True when the ChefCrowEventScript actor is loaded in a visible level of the current world (so RouteActorInitialize /
+// ReceiveBeginPlay has already completed and won't later re-hide CrowNPC after Activate consumes DoOnce).
+bool IsChefActorReady(SDK::UObject* obj) {
+    if (!obj || !ue::IsValid(obj) || !obj->IsA(SDK::AActor::StaticClass())) return false;
+    auto* a = static_cast<SDK::AActor*>(obj);
+    if (a->bActorIsBeingDestroyed || !a->RootComponent || !ue::IsValid(a->RootComponent)) return false;
+    SDK::UWorld* w = ue::World();
+    SDK::UObject* outer = a->Outer;
+    if (!w || !outer || !outer->IsA(SDK::ULevel::StaticClass())) return false;
+    auto* level = static_cast<SDK::ULevel*>(outer);
+    return level->OwningWorld == w && level->bIsVisible;
+}
+
+// Replays ChefCrowEventScript_C::Activate(false, StartTrigger) instead of raw SetUpEvent so its DoOnce gate and
+// completion checks stay consistent. Returns false if the actor/player is not ready yet (caller should defer).
+bool RunChefStart(SDK::UObject* obj) {
+    if (!IsChefActorReady(obj)) return false;
+    SDK::ACharacter* ch = ue::LocalCharacter();
+    if (!ch || !ue::IsValid(ch)) return false;
+    const refl::BoolBit evBit = refl::FindBool(obj->Class, "EventActive");
+    if (evBit.offset >= 0 && ReadBoolProp(obj, evBit)) return true;
+    SDK::UFunction* fn = ue::FindFunction(obj, "Activate");
+    if (!fn) return true;
+    SDK::UObject* startTrigger = ReadObjectProp(obj, "StartTrigger");
+    if (!startTrigger || !ue::IsValid(startTrigger)) {
+        QD_WARN(kTag, "ChefCrowEventScript {} has no valid StartTrigger; skipped", ue::PathName(obj));
+        return true;
+    }
+    alignas(16) uint8_t parms[512] = {};
+    bool foundTriggerParm = false;
+    for (SDK::FField* f = fn->ChildProperties; f; f = f->Next) {
+        auto* p = static_cast<SDK::FProperty*>(f);
+        if (!(p->PropertyFlags & CPF_Parm) || (p->PropertyFlags & (CPF_OutParm | CPF_ReturnParm))) continue;
+        if (p->Offset < 0 || static_cast<size_t>(p->Offset + p->ElementSize) > sizeof(parms)) continue;
+        const std::string pname = ue::ToString(f->Name);
+        if (refl::KindOf(f) == refl::Kind::Bool && (pname == "ActivateByLoad" || pname == "WasFromLoad")) {
+            auto* b = static_cast<SDK::FBoolProperty*>(f);
+            parms[p->Offset + b->ByteOffset] &= static_cast<uint8_t>(~b->ByteMask);
+        } else if (refl::KindOf(f) == refl::Kind::Object && pname == "ActorThatTriggered") {
+            std::memcpy(parms + p->Offset, &startTrigger, sizeof(startTrigger));
+            foundTriggerParm = true;
+        }
+    }
+    if (!foundTriggerParm) {
+        QD_WARN(kTag, "ChefCrowEventScript:Activate missing ActorThatTriggered param; skipped");
+        return true;
+    }
+    auto& s = S();
+    const refl::BoolBit tpBit = refl::FindBool(ch->Class, "TeleportedRecently");
+    const bool hadTp = tpBit.offset >= 0;
+    const bool prevTp = hadTp ? ReadBoolProp(ch, tpBit) : false;
+    if (hadTp) WriteBoolProp(ch, tpBit, true);
+
+    const bool prevReplaying = s.replaying;
+    const bool prevReplayingChef = s.replayingChef;
+    s.replaying = true;
+    s.replayingChef = true;
+    s.replayed[obj] = util::NowSec();
+    ue::CallFunction(obj, fn, parms);
+    s.replayingChef = prevReplayingChef;
+    s.replaying = prevReplaying;
+
+    if (hadTp && ue::IsValid(ch)) WriteBoolProp(ch, tpBit, prevTp);
+    return true;
+}
 
 std::string FunctionName(const char* path) {
     const char* c = std::strrchr(path, ':');
@@ -645,7 +750,15 @@ std::string FunctionName(const char* path) {
 
 void QueueEvent(size_t index, SDK::UObject* obj) {
     auto& s = S();
-    if (s.replaying || !coop::InSession() || !obj || !ue::IsValid(obj)) return;
+    if (!coop::InSession() || !obj || !ue::IsValid(obj)) return;
+    const uint8_t flags = kMirrored[index].flags;
+    // Chef events may fire inside a replayed DoTrigger (when a non-flagged player walks into FirstTimeTrigger first
+    // and the flagged peer runs SetUpEvent while replaying DoTrigger): guard them with replayingChef + dedupe instead.
+    if (flags & (kMirrorChefStart | kMirrorChefEnd)) {
+        if (s.replayingChef || WorldSyncReplayedRecently(obj, 3.0)) return;
+    } else if (s.replaying) {
+        return;
+    }
     // while a save loads (death, joining) the game re-runs triggers to restore them: that is not a player's action
     if (util::NowSec() < s.quietUntil || !ActiveSave() || !ue::LocalCharacter()) return;
     const std::string path = ue::PathName(obj);
@@ -660,20 +773,43 @@ void RunEvent(const std::string& key) {
     if (key.size() < 4 || key[0] != 'e' || colon == std::string::npos) return;
     const size_t index = static_cast<size_t>(std::atoi(key.substr(1, colon - 1).c_str()));
     if (index >= kMirroredCount) return;
+    const uint8_t flags = kMirrored[index].flags;
     const std::string path = key.substr(colon + 1);
+    if (flags & kMirrorChefEnd) s.pendingChefEvent.clear();
     SDK::UObject* obj = ue::FindObject(path);
-    if (!obj || !ue::IsValid(obj)) {
-        QD_INFO(kTag, "event {} for {}: not loaded here, skipped", FunctionName(kMirrored[index]), path);
+    if (flags & kMirrorChefStart) {
+        if (!RunChefStart(obj)) {
+            s.pendingChefEvent = path;
+            QD_INFO(kTag, "event {} for {}: not ready here yet, deferred", FunctionName(kMirrored[index].path), path);
+            return;
+        }
+        s.pendingChefEvent.clear();
+        QD_INFO(kTag, "ran Activate(StartTrigger) on {}", path);
         return;
     }
-    SDK::UFunction* fn = ue::FindFunction(obj, FunctionName(kMirrored[index]));
+    if (!obj || !ue::IsValid(obj)) {
+        QD_INFO(kTag, "event {} for {}: not loaded here, skipped", FunctionName(kMirrored[index].path), path);
+        return;
+    }
+    if (flags & kMirrorChefEnd) {
+        const refl::BoolBit evBit = refl::FindBool(obj->Class, "EventActive");
+        if (evBit.offset < 0 || !ReadBoolProp(obj, evBit)) {
+            QD_INFO(kTag, "event EndEvent for {}: EventActive is false, skipped", path);
+            return;
+        }
+    }
+    SDK::UFunction* fn = ue::FindFunction(obj, FunctionName(kMirrored[index].path));
     if (!fn) return;
     alignas(16) uint8_t parms[512] = {};   // DoTrigger has none; BeginCutscene's "Ended" delegate stays unbound
+    const bool prevReplaying = s.replaying;
+    const bool prevReplayingChef = s.replayingChef;
     s.replaying = true;
+    if (flags & kMirrorChefEnd) s.replayingChef = true;
     s.replayed[obj] = util::NowSec();
     ue::CallFunction(obj, fn, parms);
-    s.replaying = false;
-    QD_INFO(kTag, "ran {} on {}", FunctionName(kMirrored[index]), path);
+    s.replayingChef = prevReplayingChef;
+    s.replaying = prevReplaying;
+    QD_INFO(kTag, "ran {} on {}", FunctionName(kMirrored[index].path), path);
 }
 
 // ------------------------------------------------------------------ diff / send
@@ -821,6 +957,7 @@ void OnWorldFlags(uint8_t fromSlot, const uint8_t* data, size_t size) {
     if (!host && !m.flags.empty() && m.flags.front().name == kResetMarker) {
         s.known = Snapshot{};
         s.taken.clear();
+        s.pendingChefEvent.clear();
         s.wiped = false;
         QD_INFO(kTag, "game over: the world is the host's save again");
     }
@@ -852,6 +989,7 @@ bool SyncSessionFlag() {
         s.pending = false;
         s.taken.clear();
         s.dropsSeen.clear();
+        s.pendingChefEvent.clear();
         s.pollIn = 0;
         s.periodicIn = 0;
         s.localDirty = true;
@@ -927,6 +1065,17 @@ void Tick(float dt) {
         }
     }
     if (cadence || periodic) EnsureIndex();
+    if (cadence && !s.pendingChefEvent.empty()) {
+        auto doneIt = s.known.named.find("ChefCrowDropoffEventComplete");
+        auto kitIt = s.known.named.find("PlayerReachedKitchen");
+        if ((doneIt != s.known.named.end() && doneIt->second > 0) ||
+            (kitIt != s.known.named.end() && kitIt->second > 0)) {
+            s.pendingChefEvent.clear();
+        } else if (SDK::UObject* obj = ue::FindObject(s.pendingChefEvent); RunChefStart(obj)) {
+            QD_INFO(kTag, "ran deferred Activate(StartTrigger) on {}", s.pendingChefEvent);
+            s.pendingChefEvent.clear();
+        }
+    }
     if (s.takenCheckDue) {
         s.takenCheckDue = false;
         if (!s.taken.empty()) RemoveTakenPickups();
@@ -943,6 +1092,7 @@ void Tick(float dt) {
         s.wiped = false;
         s.known = cur;
         s.taken.clear();
+        s.pendingChefEvent.clear();
         s.dropsSeen = cur.drops;
         const auto all = FullState(true);
         SendChunks(all, true, kEveryone);
@@ -1069,6 +1219,7 @@ void WorldSyncNewRound() {
     s.taken.clear();
     s.dropsSeen.clear();
     s.eventsOut.clear();
+    s.pendingChefEvent.clear();
     s.pollIn = 0;
     s.periodicIn = 0;
     s.localDirty = true;
@@ -1091,7 +1242,7 @@ void WorldSyncInit() {
     coop::AddMemberListener(&OnMember);
     auto& ids = s.hookIds;
     for (size_t i = 0; i < kMirroredCount; ++i)
-        ids.push_back(hooks::AddPre(kMirrored[i], [i](hooks::CallInfo& ci) {
+        ids.push_back(hooks::AddPre(kMirrored[i].path, [i](hooks::CallInfo& ci) {
             QueueEvent(i, ci.object);
             return false;
         }));

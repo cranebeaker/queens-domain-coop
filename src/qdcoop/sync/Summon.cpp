@@ -85,8 +85,13 @@ void EndHold(bool success) {
     s.holding = false;
     g_busy = false;
     SDK::ACharacter* ch = ue::LocalCharacter();
-    if (ch && ue::IsValid(ch) && ch->CharacterMovement && ue::IsValid(ch->CharacterMovement))
-        ch->CharacterMovement->SetMovementMode(SDK::EMovementMode::MOVE_Falling, 0);   // finds the floor next tick
+    if (ch && ue::IsValid(ch)) {
+        if (ch->CharacterMovement && ue::IsValid(ch->CharacterMovement))
+            ch->CharacterMovement->SetMovementMode(SDK::EMovementMode::MOVE_Falling, 0);   // finds the floor next tick
+        // Refresh the 2.0 s TeleportedRecently window when the 1-10 s streaming hold finishes so walking into a
+        // teleport-gated trigger (such as the Chef Crow dropoff event in 100_GR) right after landing still passes.
+        if (success && IsFsPlayer(ch)) ue::CallNoParams(ch, "SetTeleportedRecently");
+    }
     if (success) ui::Toast(ui::Tr("summon.done"), ui::ToastKind::Success, 3.0f);
 }
 
@@ -128,6 +133,10 @@ void DoSummon(uint8_t target = kHostSlot) {
     const SDK::FVector dest(feet.x + std::cos(rad) * kSideOffset, feet.y + std::sin(rad) * kSideOffset,
                             feet.z + half + kLift);
     const SDK::FRotator rot(0.0f, yaw, 0.0f);
+
+    // Mark the player as recently teleported (2.0 s RetriggerableDelay on FS_PlayerChar_C) before moving so landing
+    // directly inside a teleport-gated trigger (such as the Chef Crow dropoff event in 100_GR) sees it immediately.
+    if (IsFsPlayer(ch)) ue::CallNoParams(ch, "SetTeleportedRecently");
 
     // TeleportToLocation(UFS_LocationData*, bool) needs a fast-travel data asset, not a position, so the game's own
     // positional teleport (Teleport_to_Loc: actor location + rotation + control rotation) is used; K2_TeleportTo is
