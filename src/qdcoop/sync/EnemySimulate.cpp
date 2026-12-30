@@ -112,7 +112,9 @@ void SimTick(double now, float dt) {
             // on the simulator, player 0 (= us) is the target
             st.targetSlot = engaged && !en->bDead ? s.localSlot : static_cast<uint8_t>(0xFF);
             if (!en->bDead) ++live;
-            if (!en->bDead) ReportMontage(e, en);
+            // Bosses with DeathIsSuspended (e.g. Whaleking) hold their collapsed pose via a looping killed montage
+            // after bDead is set; keep mirroring boss montages so followers do not stay upright in idle.
+            if (!en->bDead || IsBossLike(e, en)) ReportMontage(e, en);
         } else {
             st.flags = 1;   // spawner without a live enemy: dead / not spawned on the host
         }

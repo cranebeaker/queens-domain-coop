@@ -66,6 +66,7 @@ constexpr uint16_t kOnce = 64;       // an encounter start that is not safe to r
                                      // another machine) a repeat is neither sent nor run until a kRearm call
 constexpr uint16_t kRearm = 128;     // the encounter on this actor ended or reset: its kOnce calls may start it again
 constexpr uint16_t kLocal = 256;     // only kRearm: never sent or skipped
+constexpr uint16_t kAllowDead = 512; // Enemy: run even when bDead is true (post-defeat dialogue / despawn)
 
 struct Fn { const char* path; Tgt tgt; Org org; uint16_t flags; };
 
@@ -107,12 +108,17 @@ constexpr Fn kFns[] = {
     // Lane B2: Aqua Ruins and Stone Garden.
     // one-shot hitbox checks a boss runs itself (the Whaleking's stomps and tail slams), outside its hitbox tick
     {"/Game/Enemies/EnemyBase.EnemyBase_C:TickIndividualHitbox", Tgt::Enemy, Org::Owner, kBossOnly | kDirect},
-    // Whaleking (and the King of Stone, its child class): the arena water, the poison pools and the horn
+    // Whaleking (and the King of Stone, its child class): the arena water, the poison pools, the horn, the laser
+    // (Niagara + sphere trace, not a hitbox) and the post-defeat dialogue despawn (fires from a local dummy NPC)
     {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:DrainWater", Tgt::Enemy, Org::Owner, kSuppress},
     {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:RefillWater", Tgt::Enemy, Org::Owner, kSuppress},
     {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:RemovePoison", Tgt::Enemy, Org::Owner, kSuppress},
     {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:KillPoisonCircles", Tgt::Enemy, Org::Owner, kSuppress},
     {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:DoHornBreak", Tgt::Enemy, Org::Owner, kSuppress},
+    {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:DoLaserAttack", Tgt::Enemy, Org::Owner, kSuppress},
+    {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:CancelLaser", Tgt::Enemy, Org::Owner, kSuppress},
+    {"/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:RewardDialogueEnded", Tgt::Enemy, Org::Any,
+     kDedupe | kAllowDead},
     // Evil Fishwife: her arena's trigger closes the temple door and raises her guardians; the guardians' resurrection
     {"/Game/Enemies/FishWifeEvil/FishWifeEvil_Spawner.FishWifeEvil_Spawner_C:Activate", Tgt::Actor, Org::Any, kLock | kDedupe},
     {"/Game/Enemies/PoisonFishMan/Guardian_Fishman_BP.Guardian_Fishman_BP_C:Resurrect", Tgt::Enemy, Org::Owner, kSuppress},
@@ -479,7 +485,7 @@ bool OnPre(hooks::CallInfo& ci, int idx) {
             m.enemyId = EnemyIdOfActor(self);
             if (m.enemyId == 0) break;
             if ((f.flags & kBossOnly) && !EnemyIsBossLike(m.enemyId)) break;
-            if (!EnemyOwnedHere(m.enemyId)) {
+            if (f.org == Org::Owner && !EnemyOwnedHere(m.enemyId)) {
                 skip = (f.flags & kSuppress) != 0;   // the owner's call drives this copy
                 break;
             }
@@ -579,7 +585,7 @@ void Run(const Pending& p) {
     const net::MsgCall& m = p.m;
     SDK::AActor* self = nullptr;
     if (m.target == net::kCallEnemy) {
-        if (EnemyOwnedHere(m.enemyId)) return;   // ownership moved to us: our copy runs it itself
+        if (f.org == Org::Owner && EnemyOwnedHere(m.enemyId)) return;   // ownership moved to us: our copy runs it itself
         self = EnemyActorOfId(m.enemyId);
     } else {
         self = static_cast<SDK::AActor*>(ActorByPath(m.actorPath));
@@ -617,7 +623,7 @@ void Run(const Pending& p) {
     if (m.target == net::kCallEnemy) {
         auto* en = static_cast<SDK::AEnemyBase_C*>(self);
         if (en->IsA(SDK::AEnemyBase_C::StaticClass())) {
-            if (en->bDead) return;
+            if (en->bDead && !(f.flags & kAllowDead)) return;
             // TickHitboxes only runs while the enemy has a target; a followed copy may never have got one
             if (!ue::IsValid(en->TargetPlayer))
                 en->TargetPlayer = static_cast<SDK::AFS_PlayerChar_C*>(ue::LocalCharacter());
@@ -645,8 +651,33 @@ void Run(const Pending& p) {
 // stays the engine's.
 constexpr size_t kPoisonListOffset = offsetof(SDK::AWhaleKingPoisonManager_C, PoisonCircles);
 constexpr const char* kPoisonManager = "/Game/Enemies/WhaleKing/WhaleKingPoisonManager.WhaleKingPoisonManager_C";
+constexpr const char* kPoisonManagerRemove =
+    "/Game/Enemies/WhaleKing/WhaleKingPoisonManager.WhaleKingPoisonManager_C:RemovePoison";
 constexpr const char* kPoisonCircle = "/Game/Enemies/WhaleKing/WhaleKingPoisonCircle.WhaleKingPoisonCircle_C";
+constexpr const char* kWhalekingBoss = "/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C";
+constexpr const char* kWhalekingRemovePoison =
+    "/Game/Enemies/WhaleKing/Whaleking_Boss_BP.Whaleking_Boss_BP_C:RemovePoison";
 struct RawArray { void* data; int32_t num; int32_t max; };
+
+// Writes Whaleking_Boss_BP_C::CurrentPoisonManager on a followed boss so IsPoisonActive() agrees with the owner
+// (DoLaserAttack reads IsPoisonActive() to choose between the normal water beam and the purple poisoned beam).
+void SetCurrentPoisonManager(SDK::AActor* boss, SDK::AActor* mgr) {
+    if (!boss || !ue::IsValid(boss) || !boss->Class) return;
+    static std::unordered_map<const void*, int32_t> offsets;
+    int32_t off = -1;
+    if (auto it = offsets.find(boss->Class); it != offsets.end()) {
+        off = it->second;
+    } else {
+        for (const SDK::UStruct* st = boss->Class; st && off < 0; st = st->SuperStruct)
+            for (SDK::FField* f = st->ChildProperties; f; f = f->Next)
+                if (refl::KindOf(f) == refl::Kind::Object && ue::ToString(f->Name) == "CurrentPoisonManager") {
+                    off = static_cast<SDK::FProperty*>(f)->Offset;
+                    break;
+                }
+        offsets.emplace(boss->Class, off);
+    }
+    if (off >= 0) std::memcpy(reinterpret_cast<uint8_t*>(boss) + off, &mgr, sizeof(mgr));
+}
 
 // The manager's list = every pool in the world (the engine fills the array, so its memory stays the engine's).
 void RefreshPoisonList(SDK::AActor* mgr, SDK::UClass* circleCls) {
@@ -668,6 +699,7 @@ void RefreshPoisonList(SDK::AActor* mgr, SDK::UClass* circleCls) {
 // here: every pool is switched off the way the owner's KillPoisonCircles does it (each pool's Deactivate: its effect
 // and collision off, gone 5 s later), and the managers of that boss (null: of every boss) stop with an empty list.
 void RemovePoisonHere(SDK::AActor* boss) {
+    if (boss) SetCurrentPoisonManager(boss, nullptr);
     SDK::UClass* mgrCls = ue::FindClass(kPoisonManager);
     SDK::UClass* circleCls = mgrCls ? ue::FindClass(kPoisonCircle) : nullptr;
     if (!circleCls) return;
@@ -686,6 +718,7 @@ void RemovePoisonHere(SDK::AActor* boss) {
     if (mgrCls) {
         std::vector<SDK::AActor*> list;
         ActorsOfClass(mgrCls, list);
+        ++S().replaying;
         for (SDK::AActor* mgr : list) {
             if (!mgr || (boss && mgr->Owner && mgr->Owner != boss)) continue;
             SDK::UFunction* fn = ue::FindFunction(mgr, "RemovePoison");
@@ -696,6 +729,7 @@ void RemovePoisonHere(SDK::AActor* boss) {
             S().poisonOff.insert(mgr);
             ++managers;
         }
+        --S().replaying;
     }
     QD_INFO(kTag, "poison off here: {} pools, {} managers", off, managers);
 }
@@ -711,11 +745,36 @@ void FollowPoison() {
         const uint64_t boss = EnemyIdOfActor(mgr->Owner);
         if (boss == 0 || EnemyOwnedHere(boss)) continue;
         RefreshPoisonList(mgr, circleCls);
+        SetCurrentPoisonManager(mgr->Owner, mgr);
         // the boss died here: its pools go, as the owner's do (a lost or late RemovePoison never leaves them behind)
         auto* en = static_cast<SDK::AEnemyBase_C*>(mgr->Owner);
         if (ue::IsValid(en) && en->IsA(SDK::AEnemyBase_C::StaticClass()) && en->bDead && !S().poisonOff.count(mgr))
             RemovePoisonHere(mgr->Owner);
     }
+}
+
+// Phase-transition poison calls PhasingMovePoison->RemovePoison() directly without going through
+// Whaleking_Boss_BP_C:RemovePoison. Mirror that clear to followers when an owned Whaleking is present.
+bool OnPoisonManagerRemove(hooks::CallInfo&) {
+    auto& s = S();
+    if (!coop::InSession() || s.replaying > 0 || s.sending > 0) return false;
+    SDK::UClass* bossCls = ue::FindClass(kWhalekingBoss);
+    if (!bossCls) return false;
+    std::vector<SDK::AActor*> bosses;
+    ActorsOfClass(bossCls, bosses);
+    for (SDK::AActor* b : bosses) {
+        const uint64_t id = EnemyIdOfActor(b);
+        if (id == 0 || !EnemyOwnedHere(id)) continue;
+        net::MsgCall m;
+        m.target = net::kCallEnemy;
+        m.enemyId = id;
+        m.fnPath = kWhalekingRemovePoison;
+        m.senderPos = LocalPos();
+        if (const auto slot = coop::LocalSlot()) m.ownerSlot = *slot;
+        s.outbox.push_back(std::move(m));
+        break;
+    }
+    return false;
 }
 
 void Tick(float dt) {
@@ -788,6 +847,7 @@ void BossSyncInit() {
     }
     s.hooks.push_back(hooks::AddPre(kTickHitboxes, [](hooks::CallInfo&) { ++S().tickHitboxes; return false; }));
     s.hooks.push_back(hooks::AddPost(kTickHitboxes, [](hooks::CallInfo&) { if (S().tickHitboxes > 0) --S().tickHitboxes; }));
+    s.hooks.push_back(hooks::AddPre(kPoisonManagerRemove, &OnPoisonManagerRemove));
     s.ticker = gamethread::AddTicker("bosssync", [](float dt) { Tick(dt); });
     QD_INFO(kTag, "initialized ({} functions)", kFnCount);
 }

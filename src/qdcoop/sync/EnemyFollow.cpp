@@ -269,7 +269,13 @@ void OnEnemyMontage(uint8_t fromSlot, const uint8_t* data, size_t size) {
     if (it == s.entries.end()) return;
     Entry& e = it->second;
     SDK::AEnemyBase_C* en = Valid(e.enemy) ? e.enemy : nullptr;
-    if (!en || en->bDead || IsMine(m.enemyId)) return;
+    if (!en || IsMine(m.enemyId)) return;
+    if (en->bDead) {
+        // Mirror looping death/collapsed montages for DeathIsSuspended bosses (e.g. Whaleking) without re-taking AI.
+        if (!IsBossLike(e, en) || m.path.empty()) return;
+        MirrorMontage(e, en, m.path);
+        return;
+    }
     TakeControl(e, en);
     MirrorMontage(e, en, m.path);
 }
