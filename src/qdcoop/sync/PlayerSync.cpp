@@ -4,6 +4,8 @@
 #include "SDK/FS_ItemData_classes.hpp"
 #include "SDK/FS_PlayerChar_classes.hpp"
 #include "SDK/FS_PlayerChar_parameters.hpp"
+#include "SDK/Player_EquipmentLight_classes.hpp"
+#include "SDK/Player_HolyAmuletLight_classes.hpp"
 #include "SDK/WeaponScriptBase_classes.hpp"
 
 #include "qdcoop/sync/PlayerSync.h"
@@ -255,6 +257,21 @@ void PollLocalEquip(float dt, SDK::ACharacter* ch, bool inSession) {
 
 // ------------------------------------------------------------------ local state
 
+bool IsEquipmentLightOn(SDK::UPlayer_EquipmentLight_C* light) {
+    if (!light || !ue::IsValid(light)) return false;
+    return light->IsVisible() && light->Intensity > 0.0f && light->AttenuationRadius > 1.0f;
+}
+
+uint8_t ReadLocalLights(SDK::ACharacter* ch) {
+    if (!IsFsPlayer(ch)) return 0;
+    auto* p = static_cast<SDK::AFS_PlayerChar_C*>(ch);
+    uint8_t mask = 0;
+    if (IsEquipmentLightOn(p->LanternLight))           mask |= net::kPlayerLightLantern;
+    if (IsEquipmentLightOn(p->RadiantFruitLight))      mask |= net::kPlayerLightRadiant;
+    if (IsEquipmentLightOn(p->Player_HolyAmuletLight)) mask |= net::kPlayerLightHoly;
+    return mask;
+}
+
 void SampleAndSend(double now, SDK::ACharacter* ch) {
     auto& L = S().local;
     auto slot = coop::LocalSlot();
@@ -284,9 +301,9 @@ void SampleAndSend(double now, SDK::ACharacter* ch) {
     uint8_t moveMode = 0;
     if (SDK::UCharacterMovementComponent* cm = ch->CharacterMovement) {
         s.vel = {cm->Velocity.X, cm->Velocity.Y, cm->Velocity.Z};
-        moveMode = static_cast<uint8_t>(cm->MovementMode);
+        moveMode = static_cast<uint8_t>(cm->MovementMode) & net::kMoveModeMask;
     }
-    s.moveMode = moveMode;
+    s.moveMode = static_cast<uint8_t>(moveMode | ReadLocalLights(ch));
 
     bool dead = false, teleporting = false, dashing = false;
     s.hpPct = 100;
@@ -346,6 +363,7 @@ struct Interp {
     float      yaw = 0;
     uint16_t   action = 0;
     uint16_t   area = 0;
+    uint8_t    lights = 0;
 };
 
 void Fill(Interp& out, const net::MsgPlayerState& s) {
@@ -354,6 +372,7 @@ void Fill(Interp& out, const net::MsgPlayerState& s) {
     out.yaw = s.yaw;
     out.action = s.actionId;
     out.area = s.areaId;
+    out.lights = s.moveMode & net::kPlayerLightMask;
 }
 
 // Remote players: the ends of the buffer show the reported state; after the last one the pose runs on along the
@@ -629,6 +648,7 @@ void Tick(float dt) {
         const float speed2D = std::sqrt(ip.vel.x * ip.vel.x + ip.vel.y * ip.vel.y);
         r.puppet->Update(ip.action, speed2D, dt);
         r.puppet->SetHead(LookHeadOf(slot));
+        r.puppet->SetLights(ip.lights);
         ++puppets;
 
         const std::string name = m.name.empty() ? ui::Tr("name.default") + std::to_string(slot + 1) : m.name;
@@ -654,6 +674,7 @@ void Tick(float dt) {
             s.dummy->SetTransform(feet, faceYaw);
             if (g_dummyAttackPulse.exchange(false)) s.dummy->TriggerAttack();
             s.dummy->Update(g_dummyAction.load(), g_dummySpeed.load(), dt);
+            s.dummy->SetLights(ReadLocalLights(ch));
             AddLabel(labels, lc, feet, "测试化身", kDummyColor);
         }
     } else if (s.dummy) {
