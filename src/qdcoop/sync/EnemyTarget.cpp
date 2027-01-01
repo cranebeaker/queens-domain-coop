@@ -343,3 +343,9 @@ template void OnNativeDistanceTo<true>(SDK::UObject*, SDK::UFunction*, void*);
 template void OnNativeDistanceTo<false>(SDK::UObject*, SDK::UFunction*, void*);
 
 }  // namespace qd::sync::enemy
+
+namespace qd::sync {
+
+SDK::AActor* EnemyTargetProxy(uint8_t slot) { return enemy::TargetProxy(slot, false); }
+
+}  // namespace qd::sync
