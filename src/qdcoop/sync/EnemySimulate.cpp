@@ -5,11 +5,16 @@ namespace qd::sync::enemy {
 
 // ------------------------------------------------------------------ montage mirror (owner side; see MirrorMontage)
 // Owner side, at the snapshot rate: report the montage our copy plays whenever it changes ("" when it stops).
-void ReportMontage(Entry& e, SDK::AEnemyBase_C* en) {
+// When periodic is true (dead boss-like enemies), also resend a live looping montage every kDeadStateInterval so
+// late-arriving followers still receive the defeated pose.
+void ReportMontage(Entry& e, SDK::AEnemyBase_C* en, double now, bool periodic) {
     SDK::UAnimMontage* m = en->GetCurrentMontage();
     if (!Valid(m)) m = nullptr;
-    if (m == e.lastMontage) return;
+    const bool changed = (m != e.lastMontage);
+    const bool resend = periodic && m != nullptr && (now - e.lastMontageAt >= kDeadStateInterval);
+    if (!changed && !resend) return;
     e.lastMontage = m;
+    e.lastMontageAt = now;
     net::MsgEnemyMontage msg;
     msg.enemyId = e.id;
     msg.ownerSlot = S().localSlot;
@@ -82,6 +87,9 @@ void SimTick(double now, float dt) {
         if (en && (s.isHost || !en->bDead)) pos = en->K2_GetActorLocation();
         else if (s.isHost && Valid(e.spawner)) pos = e.spawner->K2_GetActorLocation();
         else {
+            // A client-owned DeathIsSuspended boss (e.g. Whaleking) may start its looping collapsed montage right as it
+            // dies before the host reclaims it; report that montage so the host and followers mirror the defeated pose.
+            if (en && en->bDead && IsBossLike(e, en)) ReportMontage(e, en, now);
             e.relevant = false;
             continue;
         }
@@ -114,7 +122,7 @@ void SimTick(double now, float dt) {
             if (!en->bDead) ++live;
             // Bosses with DeathIsSuspended (e.g. Whaleking) hold their collapsed pose via a looping killed montage
             // after bDead is set; keep mirroring boss montages so followers do not stay upright in idle.
-            if (!en->bDead || IsBossLike(e, en)) ReportMontage(e, en);
+            if (!en->bDead || IsBossLike(e, en)) ReportMontage(e, en, now, en->bDead);
         } else {
             st.flags = 1;   // spawner without a live enemy: dead / not spawned on the host
         }

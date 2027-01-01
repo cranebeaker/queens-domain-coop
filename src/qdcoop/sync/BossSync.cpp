@@ -578,6 +578,7 @@ void PullIn(const net::MsgCall& m) {
 }
 
 void RemovePoisonHere(SDK::AActor* boss);
+void FollowPoison();
 
 void Run(const Pending& p) {
     auto& s = S();
@@ -636,6 +637,7 @@ void Run(const Pending& p) {
         PullIn(m);
         s.encounterReplayAt = now;
     }
+    if (m.target == net::kCallEnemy && name == "DoLaserAttack") FollowPoison();
     ++s.replaying;
     ue::CallFunction(self, fn, parms.data());
     --s.replaying;
