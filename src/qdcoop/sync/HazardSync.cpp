@@ -518,9 +518,12 @@ void SpawnRemote(const net::MsgHazard& m) {
 
     const SDK::FTransform t = SpawnTransform(m);
     s.spawningRemote = true;
+    // Whaleking spawns WhaleKingPoisonManager with Owner = None, but BossSync::FollowPoison needs Owner set to the
+    // followed boss to populate PoisonCircles and track CurrentPoisonManager.
+    const bool forceOwner = enemy && m.classPath == "/Game/Enemies/WhaleKing/WhaleKingPoisonManager.WhaleKingPoisonManager_C";
     SDK::AActor* a = SDK::UGameplayStatics::BeginDeferredActorSpawnFromClass(
         w, cls, t, SDK::ESpawnActorCollisionHandlingMethod::AlwaysSpawn,
-        (enemy && (m.flags & kOwnerIsEnemy)) ? enemy : nullptr);
+        (enemy && ((m.flags & kOwnerIsEnemy) || forceOwner)) ? enemy : nullptr);
     if (a) {
         if (isDrop) s.knownDrops.insert(a);
         if (enemy && (m.flags & kInstigatorIsEnemy) && enemy->IsA(SDK::APawn::StaticClass()))

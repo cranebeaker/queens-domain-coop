@@ -318,6 +318,8 @@ struct Entry {
     double      sentAt = -100;
     double      followDelay = kInterpDelay;        // follower: current interpolation delay for this enemy
     const void* lastMontage = nullptr;             // owner: montage reported last (UAnimMontage*, identity only)
+    double      lastMontageAt = -100;              // owner: when lastMontage was sent (periodic resend for dead bosses)
+    const void* mirroredDeadMontage = nullptr;     // follower: looping defeated montage we started (so "" stops only it)
 };
 
 // Ownership of one enemy id. Kept outside Entry so it survives world changes and entry pruning (a snapshot from the
@@ -654,7 +656,7 @@ void HostSendOwnerTable(uint8_t slot);
 void OnEnemyOwner(uint8_t, const uint8_t* data, size_t size);
 
 // EnemySimulate.cpp
-void ReportMontage(Entry& e, SDK::AEnemyBase_C* en);
+void ReportMontage(Entry& e, SDK::AEnemyBase_C* en, double now, bool periodic = false);
 void SendEvent(uint64_t id, net::EnemyEventType type, int32_t arg, uint32_t seed = 0);
 Change StateChange(const net::EnemyState& a, const net::EnemyState& b);
 void SimTick(double now, float dt);

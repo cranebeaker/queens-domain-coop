@@ -264,12 +264,37 @@ void OnEnemyMontage(uint8_t fromSlot, const uint8_t* data, size_t size) {
     net::MsgEnemyMontage m;
     if (!net::Decode(data, size, m)) return;
     if (!coop::AcceptRelayed(fromSlot, m, &net::MsgEnemyMontage::ownerSlot, net::Channel::Reliable)) return;
-    if (OwnerOf(m.enemyId).slot != m.ownerSlot) return;
+    const OwnerRec& rec = OwnerOf(m.enemyId);
+    const bool fromOwner = (rec.slot == m.ownerSlot);
+    const bool fromPrev = (!fromOwner && rec.prev == m.ownerSlot && util::NowSec() - rec.changedAt < kOwnerGraceSec);
+    if (!fromOwner && !fromPrev) return;
     auto it = s.entries.find(m.enemyId);
     if (it == s.entries.end()) return;
     Entry& e = it->second;
     SDK::AEnemyBase_C* en = Valid(e.enemy) ? e.enemy : nullptr;
-    if (!en || en->bDead || IsMine(m.enemyId)) return;
+    if (!en) return;
+    if (en->bDead) {
+        // Mirror looping death/collapsed montages for DeathIsSuspended bosses (e.g. Whaleking) without re-taking AI.
+        // Also accept a non-empty defeated montage from the previous owner right after reclaim (e.g. host reclaiming
+        // a client-owned boss on death) so the new owner adopts and propagates the collapsed pose.
+        if (!IsBossLike(e, en)) return;
+        if (m.path.empty()) {
+            if (!fromOwner || IsMine(m.enemyId)) return;
+            if (e.mirroredDeadMontage) {
+                SDK::UAnimMontage* cur = en->GetCurrentMontage();
+                if (Valid(cur) && cur == e.mirroredDeadMontage) en->StopAnimMontage(cur);
+                e.mirroredDeadMontage = nullptr;
+            }
+            return;
+        }
+        if (IsMine(m.enemyId) && !fromPrev) return;
+        MirrorMontage(e, en, m.path);
+        SDK::UAnimMontage* cur = en->GetCurrentMontage();
+        e.mirroredDeadMontage = Valid(cur) ? cur : nullptr;
+        return;
+    }
+    if (!fromOwner || IsMine(m.enemyId)) return;
+    e.mirroredDeadMontage = nullptr;
     TakeControl(e, en);
     MirrorMontage(e, en, m.path);
 }
