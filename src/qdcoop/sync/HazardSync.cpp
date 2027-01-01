@@ -25,6 +25,8 @@
 #include "qdcoop/sync/BossSync.h"
 #include "qdcoop/sync/Coop.h"
 #include "qdcoop/sync/EnemySync.h"
+#include "qdcoop/sync/PlayerSync.h"
+#include "qdcoop/sync/Reflection.h"
 #include "qdcoop/core/Util.h"
 #include "qdcoop/sync/SyncMath.h"
 
@@ -44,15 +46,20 @@ namespace {
 constexpr const char* kTag = "hazard";
 constexpr uint8_t kOwnerIsEnemy = 1, kInstigatorIsEnemy = 2, kIsDrop = 4, kIsAdd = 8;
 // 1.6.14: guid[0..2] carry the projectile's velocity (float bits)
-constexpr uint8_t kIsFired = 16;       // a held attack actor sent when it is thrown (a golem's rock): fired on arrival
-constexpr uint8_t kIsPlayerShot = 32;  // a player's projectile (thrown knives, axes, shots): a copy that only shows
-constexpr double  kShotMaxSec = 3.0;   // a player's shot copy lives at most this long (until what it would hit)
-constexpr const char* kGolemRockFire = "/Game/Enemies/Golem/Golem_Rock_Projectile.Golem_Rock_Projectile_C:Fire";
+constexpr uint8_t kIsFired = 16;          // a held projectile (DisableAutoFire) sent once activated: fired on arrival
+constexpr uint8_t kIsPlayerShot = 32;     // a player's projectile (thrown knives, axes, shots): a copy that only shows
+constexpr uint8_t kHasVelocity = 64;      // guid[0..2] carry ProjectileMovement->Velocity (float bits)
+constexpr uint8_t kHasHomingTarget = 128; // guid[3] carries target player slot + 1 (1..kMaxPlayers)
+constexpr double  kShotMaxSec = 3.0;      // a player's shot copy lives at most this long (until what it would hit)
+constexpr double  kPendingTimeoutSec = 10.0; // max wait for a DisableAutoFire held projectile to activate before dropping
 
 SDK::UProjectileMovementComponent* ProjectileOf(SDK::AActor* a) {
     if (!a) return nullptr;
     SDK::UActorComponent* c = a->GetComponentByClass(SDK::UProjectileMovementComponent::StaticClass());
     return c && ue::IsValid(c) ? static_cast<SDK::UProjectileMovementComponent*>(c) : nullptr;
+}
+bool FiniteVec(const SDK::FVector& v) {
+    return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z);
 }
 void PutVelocity(std::array<uint32_t, 4>& g, const SDK::FVector& v) {
     std::memcpy(&g[0], &v.X, 4);
@@ -99,11 +106,9 @@ constexpr const char* kPickupClass = "/Game/Blueprints/CoreItemPickupActor.CoreI
 constexpr const char* kNpcClass = "/Game/NPCs/NPC_Base.NPC_Base_C";
 constexpr const char* kEnemyBaseClass = "/Game/Enemies/EnemyBase.EnemyBase_C";
 // Attack actors that only make sense on the machine that runs the enemy: the Whaleking's fish carrier holds the add it
-// releases (the add itself is copied, see kIsAdd), a golem's rock is held in its hand until its throw (a follower's copy
-// throws its own when it replays the attack).
+// releases (the add itself is copied, see kIsAdd).
 constexpr const char* kLocalOnly[] = {
     "/Game/Enemies/WhaleKing/FishSpawnProjectile.FishSpawnProjectile_C",
-    "/Game/Enemies/Golem/Golem_Rock_Projectile.Golem_Rock_Projectile_C",
 };
 constexpr size_t kDropperOffset = offsetof(SDK::Params::SpawnItemDrop_C_TrySpawningItem, Dropper);
 constexpr size_t kLocationOffset = offsetof(SDK::Params::SpawnItemDrop_C_TrySpawningItem, Location);
@@ -138,20 +143,106 @@ struct State {
     // are matched to it and sent.
     struct Roll { double at; uint64_t enemy; SDK::FVector where; };
     struct Recent { double at; SDK::UClass* cls; SDK::FVector where; };
+    // Enemy hazards queued on FinishSpawningActor and snapshotted on Tick() after the spawning Blueprint finishes
+    // configuring post-spawn Velocity / HomingTargetComponent (or after a DisableAutoFire projectile activates).
+    struct PendingHazard {
+        SDK::AActor* actor = nullptr;
+        int32_t      actorIndex = -1;
+        SDK::FName   actorName;
+        uint64_t     enemyId = 0;
+        uint8_t      ownerSlot = 0;
+        uint8_t      flags = 0;
+        uint64_t     addId = 0;
+        double       spawnedAt = 0;
+        bool         disableAutoFire = false;
+    };
+    struct WeakCacheEntry {
+        int32_t             index = -1;
+        SDK::FName          name;
+        SDK::FWeakObjectPtr weak{};
+    };
     std::vector<Recent> sentDrops;            // drops we rolled and sent: a twin from another machine is not spawned
     std::vector<Roll> rolls;
     // drop pickups already seen (sent or received). Keyed by address: pruned of actors that are gone before every
     // scan, so a new pickup the engine puts at a freed one's address is not taken for it.
     std::unordered_set<const void*> knownDrops;
-    SDK::UWorld* dropWorld = nullptr;
-    std::vector<net::MsgHazard> outbox;      // filled inside the spawn hook, sent by the ticker
+    SDK::UWorld* world = nullptr;
+    std::vector<PendingHazard> pending;      // filled inside OnSpawned, snapshotted & drained by Tick
+    std::vector<net::MsgHazard> outbox;      // ready to broadcast on Tick
     std::vector<net::MsgHazard> inbox;       // received, spawned by the ticker (never inside a hook)
     std::unordered_map<const void*, Layout> layouts;
+    std::unordered_map<const void*, refl::BoolBit> disableAutoFireBits;
+    std::unordered_map<const void*, WeakCacheEntry> weakPtrs;
     int sent = 0, spawned = 0;
 };
 State& S() {
     static State s;
     return s;
+}
+
+bool HasDisableAutoFire(SDK::AActor* a) {
+    if (!a || !a->Class) return false;
+    auto& cache = S().disableAutoFireBits;
+    refl::BoolBit bit;
+    if (auto it = cache.find(a->Class); it != cache.end()) {
+        bit = it->second;
+    } else {
+        bit = refl::FindBool(a->Class, "DisableAutoFire");
+        cache.emplace(a->Class, bit);
+    }
+    if (bit.offset < 0 || !bit.mask) return false;
+    return (reinterpret_cast<const uint8_t*>(a)[bit.offset] & bit.mask) != 0;
+}
+
+// Identify which player slot (0..kMaxPlayers-1) owns a projectile's HomingTargetComponent (-1 if not a player).
+int HomingTargetSlot(SDK::USceneComponent* comp) {
+    if (!comp || !ue::IsValid(comp) || !comp->IsA(SDK::USceneComponent::StaticClass())) return -1;
+    SDK::AActor* owner = comp->GetOwner();
+    if (!owner || !ue::IsValid(owner)) return -1;
+    const auto localSlot = coop::LocalSlot();
+    if (localSlot) {
+        if (SDK::ACharacter* me = ue::LocalCharacter(); me && owner == me) return *localSlot;
+    }
+    for (uint8_t slot = 0; slot < net::kMaxPlayers; ++slot) {
+        if (localSlot && slot == *localSlot) continue;
+        if (owner == EnemyTargetProxy(slot) || owner == playersync::PuppetActor(slot)) return slot;
+    }
+    return -1;
+}
+
+// Resolve a player slot's RootComponent on this machine for homing projectiles (local character, or remote proxy / puppet).
+SDK::USceneComponent* HomingTargetComponentForSlot(uint8_t slot) {
+    if (slot >= net::kMaxPlayers) return nullptr;
+    const auto localSlot = coop::LocalSlot();
+    SDK::AActor* actor = nullptr;
+    if (localSlot && slot == *localSlot) {
+        actor = ue::LocalCharacter();
+    } else {
+        actor = EnemyTargetProxy(slot);
+        if (!actor || !ue::IsValid(actor)) actor = playersync::PuppetActor(slot);
+    }
+    if (!actor || !ue::IsValid(actor)) return nullptr;
+    SDK::USceneComponent* root = actor->K2_GetRootComponent();
+    return (root && ue::IsValid(root)) ? root : nullptr;
+}
+
+// Build an engine-valid FWeakObjectPtr (with allocated FUObjectItem serial number) via Conv_ObjectToSoftObjectReference,
+// cached per live UObject so we only invoke the engine once per player RootComponent.
+SDK::FWeakObjectPtr WeakPtrOf(SDK::UObject* obj) {
+    SDK::FWeakObjectPtr out{};
+    out.ObjectIndex = -1;
+    out.ObjectSerialNumber = 0;
+    if (!obj || !ue::IsValid(obj)) return out;
+    auto& cache = S().weakPtrs;
+    if (auto it = cache.find(obj); it != cache.end() && it->second.index == obj->Index && it->second.name == obj->Name)
+        return it->second.weak;
+    const auto soft = SDK::UKismetSystemLibrary::Conv_ObjectToSoftObjectReference(obj);
+    if (soft.WeakPtr.ObjectIndex == obj->Index && soft.WeakPtr.ObjectSerialNumber != 0) {
+        if (cache.size() > 256) cache.clear();
+        cache[obj] = {obj->Index, obj->Name, soft.WeakPtr};
+        return soft.WeakPtr;
+    }
+    return out;
 }
 
 bool GeneratedName(const std::string& n) {   // timeline outputs: they belong to a running timeline
@@ -343,30 +434,101 @@ void OnSpawned(SDK::UObject* caller, SDK::UFunction*, void* result) {
     const bool add = s.enemyCls && actor->IsA(s.enemyCls);
     if (actor->IsA(SDK::APawn::StaticClass()) && !add) return;
     if (SDK::UClass* sav = SDK::ASavableActor_C::StaticClass(); sav && actor->IsA(sav)) return;
+    const std::string classPath = ue::PathName(actor->Class);
+    if (classPath.empty() || classPath.size() > net::kMaxClassPathBytes) return;
     for (const char* lo : kLocalOnly)
-        if (ue::PathName(actor->Class) == lo) return;
+        if (classPath == lo) return;
     SDK::AActor* enemy = EnemyActorOfId(id);
     if (!enemy) return;
     const auto slot = coop::LocalSlot();
     if (!slot) return;
 
-    net::MsgHazard m;
-    m.enemyId = id;
-    m.ownerSlot = *slot;
+    // Defer snapshotting until Tick() so the spawning Blueprint can finish setting post-spawn Velocity /
+    // HomingTargetComponent, and DisableAutoFire held projectiles (e.g. golem rocks) wait until activated.
+    uint8_t flags = 0;
+    uint64_t addId = 0;
     if (add) {
-        m.flags |= kIsAdd;
-        const uint64_t addId = EnemyIdForNewActor(actor);
-        m.guid = {static_cast<uint32_t>(addId), static_cast<uint32_t>(addId >> 32), 0, 0};
+        flags |= kIsAdd;
+        addId = EnemyIdForNewActor(actor);
     }
-    m.classPath = ue::PathName(actor->Class);
-    if (m.classPath.empty() || m.classPath.size() > net::kMaxClassPathBytes) return;
-    if (actor->Owner == enemy) m.flags |= kOwnerIsEnemy;
-    if (static_cast<SDK::AActor*>(actor->Instigator) == enemy) m.flags |= kInstigatorIsEnemy;
-    PutTransform(m, actor);
-    const Layout& l = LayoutFor(actor->Class);
-    m.layout = l.hash;
-    if (!l.fields.empty()) Capture(actor, l, enemy, m.vars);
-    s.outbox.push_back(std::move(m));
+    if (actor->Owner == enemy) flags |= kOwnerIsEnemy;
+    if (static_cast<SDK::AActor*>(actor->Instigator) == enemy) flags |= kInstigatorIsEnemy;
+    s.pending.push_back(State::PendingHazard{
+        actor,
+        actor->Index,
+        actor->Name,
+        id,
+        *slot,
+        flags,
+        addId,
+        util::NowSec(),
+        HasDisableAutoFire(actor),
+    });
+}
+
+void DrainPending(double now) {
+    auto& s = S();
+    if (s.pending.empty()) return;
+    std::vector<State::PendingHazard> batch;
+    batch.swap(s.pending);
+    std::vector<State::PendingHazard> keep;
+    for (State::PendingHazard& p : batch) {
+        if (!ue::IsValid(p.actor) || p.actor->Index != p.actorIndex || p.actor->Name != p.actorName ||
+            !p.actor->IsA(SDK::AActor::StaticClass()) || !p.actor->Class)
+            continue;
+        if (!EnemyOwnedHere(p.enemyId)) continue;
+        SDK::AActor* enemy = EnemyActorOfId(p.enemyId);
+        if (!enemy) continue;
+
+        const bool isAdd = (p.flags & kIsAdd) != 0;
+        SDK::UProjectileMovementComponent* pm = isAdd ? nullptr : ProjectileOf(p.actor);
+        if (!p.disableAutoFire && HasDisableAutoFire(p.actor)) p.disableAutoFire = true;
+        if (p.disableAutoFire && pm && !pm->IsActive()) {
+            if (now - p.spawnedAt <= kPendingTimeoutSec) keep.push_back(std::move(p));
+            continue;
+        }
+
+        net::MsgHazard m;
+        m.enemyId = p.enemyId;
+        m.ownerSlot = p.ownerSlot;
+        m.flags = p.flags;
+        if (p.actor->Owner == enemy) m.flags |= kOwnerIsEnemy;
+        if (static_cast<SDK::AActor*>(p.actor->Instigator) == enemy) m.flags |= kInstigatorIsEnemy;
+        m.classPath = ue::PathName(p.actor->Class);
+        if (m.classPath.empty() || m.classPath.size() > net::kMaxClassPathBytes) continue;
+        PutTransform(m, p.actor);
+        if (!Finite(m)) continue;
+        const Layout& l = LayoutFor(p.actor->Class);
+        m.layout = l.hash;
+        if (!l.fields.empty()) Capture(p.actor, l, enemy, m.vars);
+        if (isAdd) {
+            m.guid = {static_cast<uint32_t>(p.addId), static_cast<uint32_t>(p.addId >> 32), 0, 0};
+        } else if (pm) {
+            const SDK::FVector vel = pm->Velocity;
+            if (FiniteVec(vel)) {
+                PutVelocity(m.guid, vel);
+                m.flags |= p.disableAutoFire ? kIsFired : kHasVelocity;
+            } else if (p.disableAutoFire) {
+                m.flags |= kIsFired;
+            }
+            if (pm->bIsHomingProjectile && pm->HomingTargetComponent.ObjectSerialNumber != 0) {
+                const int targetSlot = HomingTargetSlot(pm->HomingTargetComponent.Get());
+                if (targetSlot >= 0 && targetSlot < net::kMaxPlayers) {
+                    m.guid[3] = static_cast<uint32_t>(targetSlot + 1);
+                    m.flags |= kHasHomingTarget;
+                }
+            }
+        }
+        s.outbox.push_back(std::move(m));
+    }
+    if (!keep.empty()) {
+        if (s.pending.empty()) {
+            s.pending = std::move(keep);
+        } else {
+            keep.insert(keep.end(), std::make_move_iterator(s.pending.begin()), std::make_move_iterator(s.pending.end()));
+            s.pending = std::move(keep);
+        }
+    }
 }
 
 bool IsDropPickup(SDK::AActor* a) {
@@ -385,11 +547,6 @@ void PruneKnownDrops() {
 // Owner: send every new drop pickup that belongs to a recent roll of one of our enemies.
 void ScanDrops(double now) {
     auto& s = S();
-    SDK::UWorld* w = ue::World();
-    if (w != s.dropWorld) {
-        s.dropWorld = w;
-        s.knownDrops.clear();
-    }
     PruneKnownDrops();
     std::erase_if(s.rolls, [&](const State::Roll& r) { return now - r.at > kRollWindowSec; });
     std::erase_if(s.sentDrops, [&](const State::Recent& r) { return now - r.at > kRollWindowSec * 2; });
@@ -539,9 +696,35 @@ void SpawnRemote(const net::MsgHazard& m) {
         if (drop) setGuid();
         if (add) EnemySyncAlias(a, static_cast<uint64_t>(m.guid[0]) | (static_cast<uint64_t>(m.guid[1]) << 32));
         SDK::UGameplayStatics::FinishSpawningActor(a, t);
-        if (m.flags & kIsFired) {   // thrown on the owner's machine: on its way here too
-            if (SDK::UProjectileMovementComponent* pm = ProjectileOf(a)) pm->Velocity = GetVelocity(m.guid);
-            ue::CallNoParams(a, "Fire");
+        if (m.flags & kIsFired) {   // held projectile activated on the owner: fire and match its exact launch velocity
+            const SDK::FVector vel = GetVelocity(m.guid);
+            const bool velOk = FiniteVec(vel);
+            if (SDK::UProjectileMovementComponent* pm = ProjectileOf(a); pm && velOk) pm->Velocity = vel;
+            const bool fired = ue::CallNoParams(a, "Fire");
+            if (ue::IsValid(a)) {
+                if (SDK::UProjectileMovementComponent* pm = ProjectileOf(a)) {
+                    if (!fired && !pm->IsActive()) pm->Activate(false);
+                    if (velOk) pm->Velocity = vel;
+                }
+            }
+        } else if (m.flags & kHasVelocity) {
+            const SDK::FVector vel = GetVelocity(m.guid);
+            if (FiniteVec(vel)) {
+                if (SDK::UProjectileMovementComponent* pm = ProjectileOf(a)) pm->Velocity = vel;
+            }
+        }
+        if (ue::IsValid(a) && (m.flags & kHasHomingTarget) && m.guid[3] >= 1 && m.guid[3] <= net::kMaxPlayers) {
+            if (SDK::UProjectileMovementComponent* pm = ProjectileOf(a)) {
+                const uint8_t targetSlot = static_cast<uint8_t>(m.guid[3] - 1);
+                if (SDK::USceneComponent* targetComp = HomingTargetComponentForSlot(targetSlot)) {
+                    const SDK::FWeakObjectPtr weak = WeakPtrOf(targetComp);
+                    if (weak.ObjectSerialNumber != 0) {
+                        pm->HomingTargetComponent.ObjectIndex = weak.ObjectIndex;
+                        pm->HomingTargetComponent.ObjectSerialNumber = weak.ObjectSerialNumber;
+                        pm->bIsHomingProjectile = true;
+                    }
+                }
+            }
         }
         if (drop && !setGuid()) QD_WARN(kTag, "drop {} spawned without a GUID slot", m.classPath);
         if (drop) {
@@ -565,17 +748,30 @@ void OnHazard(uint8_t fromSlot, const uint8_t* data, size_t size) {
 
 void Tick(float) {
     auto& s = S();
+    SDK::UWorld* w = ue::World();
+    if (w != s.world) {
+        s.world = w;
+        s.knownDrops.clear();
+        s.pending.clear();
+        s.disableAutoFireBits.clear();
+        s.weakPtrs.clear();
+        s.layouts.clear();
+    }
     if (!coop::InSession()) {
+        s.pending.clear();
         s.outbox.clear();
         s.inbox.clear();
+        s.rolls.clear();
         return;
     }
+    const double now = util::NowSec();
     if (!s.rolls.empty()) {
-        ScanDrops(util::NowSec());
-    } else if (util::NowSec() >= s.nextPrune) {
-        s.nextPrune = util::NowSec() + 2.0;
+        ScanDrops(now);
+    } else if (now >= s.nextPrune) {
+        s.nextPrune = now + 2.0;
         PruneKnownDrops();
     }
+    DrainPending(now);
     if (!s.outbox.empty()) {
         std::vector<net::MsgHazard> out;
         out.swap(s.outbox);
@@ -639,30 +835,6 @@ void HazardSyncInit() {
         }
         return false;
     }));
-    // 1.6.14: a golem's rock is held in its hand (kLocalOnly) and sent when it is thrown
-    s.hookIds.push_back(hooks::AddPost(kGolemRockFire, [](hooks::CallInfo& ci) {
-        auto& st = S();
-        auto* rock = static_cast<SDK::AActor*>(ci.object);
-        if (st.spawningRemote || !coop::InSession() || !rock || !ue::IsValid(rock)) return;
-        uint64_t id = 0;
-        if (rock->Instigator) id = EnemyIdOfActor(rock->Instigator);
-        if (!id && rock->Owner) id = EnemyIdOfActor(rock->Owner);
-        if (!id || !EnemyOwnedHere(id)) return;
-        SDK::AActor* enemy = EnemyActorOfId(id);
-        SDK::UProjectileMovementComponent* pm = ProjectileOf(rock);
-        const auto slot = coop::LocalSlot();
-        if (!enemy || !pm || !slot) return;
-        net::MsgHazard m;
-        m.enemyId = id;
-        m.ownerSlot = *slot;
-        m.flags = kIsFired;
-        if (rock->Owner == enemy) m.flags |= kOwnerIsEnemy;
-        if (static_cast<SDK::AActor*>(rock->Instigator) == enemy) m.flags |= kInstigatorIsEnemy;
-        m.classPath = ue::PathName(rock->Class);
-        PutTransform(m, rock);
-        PutVelocity(m.guid, pm->Velocity);
-        st.outbox.push_back(std::move(m));
-    }));
     if (!hooks::AddNativePost("/Script/Engine.GameplayStatics:FinishSpawningActor", &OnSpawned))
         QD_WARN(kTag, "FinishSpawningActor not hooked: enemy projectiles stay local");
     s.ticker = gamethread::AddTicker("hazardsync", [](float dt) { Tick(dt); });
@@ -678,6 +850,15 @@ void HazardSyncShutdown() {
         gamethread::RemoveTicker(s.ticker);
         s.ticker = 0;
     }
+    s.pending.clear();
+    s.outbox.clear();
+    s.inbox.clear();
+    s.rolls.clear();
+    s.knownDrops.clear();
+    s.disableAutoFireBits.clear();
+    s.weakPtrs.clear();
+    s.layouts.clear();
+    s.world = nullptr;
     s.inited = false;
 }
 
