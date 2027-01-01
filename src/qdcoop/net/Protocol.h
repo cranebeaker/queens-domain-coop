@@ -45,13 +45,21 @@ struct MsgPeerLeft    { uint8_t slot = 0; };
 struct MsgNameChanged { uint8_t slot = 0; std::string name; };
 
 // ---- players ----
+// MsgPlayerState::moveMode carries EMovementMode in the low 4 bits (0..6); the high 4 bits carry
+// active player equipment/status lights (backward-compatible with v17 peers, which ignore moveMode).
+constexpr uint8_t kMoveModeMask       = 0x0F;
+constexpr uint8_t kPlayerLightLantern = 0x10;   // FS_PlayerChar_C::LanternLight
+constexpr uint8_t kPlayerLightRadiant = 0x20;   // FS_PlayerChar_C::RadiantFruitLight
+constexpr uint8_t kPlayerLightHoly    = 0x40;   // FS_PlayerChar_C::Player_HolyAmuletLight
+constexpr uint8_t kPlayerLightMask    = 0x70;
+
 struct MsgPlayerState {          // Unreliable, 20 Hz. Host relays clients' states to the other clients.
     uint8_t  slot = 0;
     uint16_t seq = 0;            // wraps; receivers drop older-than-latest (serial-number arithmetic)
     Vec3f    pos;                // cm, world
     float    yaw = 0, pitch = 0; // degrees
     Vec3f    vel;
-    uint8_t  moveMode = 0;       // EMovementMode
+    uint8_t  moveMode = 0;       // low 4 bits: EMovementMode; high 4 bits: kPlayerLight* bitmask
     uint16_t actionId = 0;       // animation action id
     uint16_t weaponId = 0;       // index into the shared weapon table, 0 = none
     uint8_t  hpPct = 100;        // 0..100

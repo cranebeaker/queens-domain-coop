@@ -2,6 +2,9 @@
 // Include order: SDK headers FIRST (see GameQueries.cpp for why).
 #include "SDK/Engine_classes.hpp"
 #include "SDK/FS_ItemData_classes.hpp"
+#include "SDK/FS_PlayerChar_classes.hpp"
+#include "SDK/Player_EquipmentLight_classes.hpp"
+#include "SDK/Player_HolyAmuletLight_classes.hpp"
 
 #include "qdcoop/sync/Puppet.h"
 #include "qdcoop/sync/HazardSync.h"
@@ -55,6 +58,56 @@ constexpr float kRateFilterHz   = 6.0f;    // walk-cycle rate follows the speed 
 constexpr float kWalkRefSpeed   = 150.0f;  // cm/s at play rate 1
 constexpr float kAttackRate     = 1.4f;
 constexpr float kDashRate       = 2.5f;
+constexpr float kLightHeightCm  = 110.0f;  // chest/lantern height above the puppet's feet
+
+struct LightSpec {
+    uint8_t           flag;
+    SDK::FLinearColor fallbackColor;
+    float             fallbackIntensity;
+    float             fallbackRadius;
+};
+
+constexpr std::array<LightSpec, 3> kLightSpecs{{
+    {net::kPlayerLightLantern, {1.0f, 0.78f, 0.45f, 1.0f}, 5000.0f, 600.0f},
+    {net::kPlayerLightRadiant, {1.0f, 0.92f, 0.65f, 1.0f}, 8000.0f, 1200.0f},
+    {net::kPlayerLightHoly,    {0.85f, 0.92f, 1.0f, 1.0f}, 6000.0f, 800.0f},
+}};
+
+SDK::UPlayer_EquipmentLight_C* LocalEquipmentLight(size_t idx) {
+    SDK::ACharacter* ch = ue::LocalCharacter();
+    if (!IsFsPlayer(ch)) return nullptr;
+    auto* p = static_cast<SDK::AFS_PlayerChar_C*>(ch);
+    switch (idx) {
+        case 0: return p->LanternLight;
+        case 1: return p->RadiantFruitLight;
+        case 2: return p->Player_HolyAmuletLight;
+        default: return nullptr;
+    }
+}
+
+void CopyLightSettings(SDK::UPointLightComponent* dst, SDK::UPlayer_EquipmentLight_C* src, const LightSpec& spec) {
+    dst->SetMobility(SDK::EComponentMobility::Movable);
+    // Disable shadow casting on remote avatar lights: the light sits inside the knight's chest mesh, so shadows
+    // would self-occlude the avatar and add dynamic point-light cubemap passes per remote player.
+    dst->SetCastShadows(false);
+    if (src && ue::IsValid(src)) {
+        dst->bUseInverseSquaredFalloff = src->bUseInverseSquaredFalloff;
+        dst->SetIntensityUnits(src->IntensityUnits);
+        dst->SetLightFalloffExponent(src->LightFalloffExponent);
+        dst->SetSourceRadius(src->SourceRadius);
+        dst->SetSoftSourceRadius(src->SoftSourceRadius);
+        dst->SetLightColor(src->GetLightColor(), true);
+        dst->SetIntensity(src->Intensity > 0.0f ? src->Intensity : spec.fallbackIntensity);
+        const float radius = src->StartingRadius > 1.0f
+                                 ? src->StartingRadius
+                                 : (src->AttenuationRadius > 1.0f ? src->AttenuationRadius : spec.fallbackRadius);
+        dst->SetAttenuationRadius(radius);
+    } else {
+        dst->SetLightColor(spec.fallbackColor, true);
+        dst->SetIntensity(spec.fallbackIntensity);
+        dst->SetAttenuationRadius(spec.fallbackRadius);
+    }
+}
 
 std::atomic<float> g_yawOffset{kDefaultMeshYawOffset};
 
@@ -496,6 +549,8 @@ bool Puppet::Spawn(const net::Vec3f& feet, float yaw) {
         weaponRetryMs_ = 0;
         ApplyWeapon();
     }
+    lightShown_ = 0;
+    if (lightMask_ != 0) ApplyLights();
     return true;
 }
 
@@ -528,11 +583,13 @@ void Puppet::Forget() {
     actor_ = nullptr;
     skel_ = nullptr;
     sword_ = nullptr;
+    lights_.fill(nullptr);
+    lightShown_ = 0;
     world_ = nullptr;
     curAnim_ = nullptr;
     animated_ = false;
     state_ = Anim::None;
-    // weaponPath_ / weaponWanted_ survive: the next Spawn() re-applies them.
+    // weaponPath_ / weaponWanted_ / lightMask_ survive: the next Spawn() re-applies them.
 }
 
 SDK::AActor* Puppet::Actor() const {
@@ -788,6 +845,39 @@ void Puppet::ApplyHead() {
     if (SDK::UPoseableMeshComponent* p = pose_.Mesh(); p && ue::IsValid(p)) p->SetMaterial(index, mi);
     headShown_ = head_;
     QD_INFO(kTag, "slot {}: head {}", slot_, head_);
+}
+
+void Puppet::SetLights(uint8_t lightMask) {
+    const uint8_t masked = lightMask & net::kPlayerLightMask;
+    if (masked == lightMask_ && masked == lightShown_) return;
+    lightMask_ = masked;
+    ApplyLights();
+}
+
+void Puppet::ApplyLights() {
+    if (!IsSpawned()) return;
+    uint8_t shown = 0;
+    for (size_t i = 0; i < kLightSpecs.size(); ++i) {
+        const bool want = (lightMask_ & kLightSpecs[i].flag) != 0;
+        if (lights_[i] && !ue::IsValid(lights_[i])) lights_[i] = nullptr;
+        if (want && !lights_[i]) {
+            const SDK::FTransform rel = motion::MakeTransform(SDK::FVector(0.0f, 0.0f, kLightHeightCm),
+                                                              SDK::FVector(1.0f, 1.0f, 1.0f));
+            SDK::UActorComponent* c = actor_->AddComponentByClass(SDK::UPointLightComponent::StaticClass(), false, rel, false);
+            if (c && c->IsA(SDK::UPointLightComponent::StaticClass())) {
+                auto* plc = static_cast<SDK::UPointLightComponent*>(c);
+                CopyLightSettings(plc, LocalEquipmentLight(i), kLightSpecs[i]);
+                lights_[i] = plc;
+            } else {
+                QD_WARN(kTag, "slot {}: AddComponentByClass(PointLightComponent) failed", slot_);
+            }
+        }
+        if (lights_[i]) {
+            lights_[i]->SetVisibility(want, false);
+            if (want) shown |= kLightSpecs[i].flag;
+        }
+    }
+    lightShown_ = shown;
 }
 
 }  // namespace qd::sync

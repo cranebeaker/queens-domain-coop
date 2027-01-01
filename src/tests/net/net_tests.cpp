@@ -203,12 +203,14 @@ void TestRoundTrips() {
     ps.yaw = 179.5f;
     ps.pitch = -45.25f;
     ps.vel = {300.f, -0.5f, 980.f};
-    ps.moveMode = 3;
+    ps.moveMode = static_cast<uint8_t>(3 | kPlayerLightLantern | kPlayerLightRadiant | kPlayerLightHoly);
     ps.actionId = 0xBEEF;
     ps.weaponId = 42;
     ps.hpPct = 77;
     ps.areaId = 0x1234;
     RoundTrip("PlayerState", ps, MsgType::PlayerState);
+    CHECK((ps.moveMode & kMoveModeMask) == 3);
+    CHECK((ps.moveMode & kPlayerLightMask) == (kPlayerLightLantern | kPlayerLightRadiant | kPlayerLightHoly));
     const size_t psBytes = Encode(ps).size();
     std::printf("  PlayerState encodes to %zu bytes\n", psBytes);
     CHECK(psBytes <= 64);
