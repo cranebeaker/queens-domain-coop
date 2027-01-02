@@ -636,6 +636,10 @@ void DrawFixTab() {
         ui::Toast(Tr("fix.resync_done"), ui::ToastKind::Info);
     }
     ImGui::EndDisabled();
+    if (Button(Tr("fix.reload_region"), ImVec2(320, 0))) gamethread::Post([] { sync::SummonReloadRegion(); });
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", Tr("fix.reload_region_help"));
+    ImGui::PopTextWrapPos();
     if (Button(Tr("fix.unstuck"), ImVec2(320, 0))) sync::PartyUnstuck();
     ImGui::BeginDisabled(!(s.inSession && s.isHost));
     if (Button(Tr("fix.restore"), ImVec2(320, 0))) sync::PartyRestoreItems();

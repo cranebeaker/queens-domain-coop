@@ -10,5 +10,8 @@ void SummonShutdown();
 void SummonToHost();
 // Teleport next to the player in `slot` (any player, the host included). Game thread.
 void SummonTo(unsigned char slot);
+// Re-apply the active (or very nearby teammate's) UFS_LevelList to force sublevel streaming when ground/props/characters
+// failed to load. Game thread.
+void SummonReloadRegion();
 
 }  // namespace qd::sync
