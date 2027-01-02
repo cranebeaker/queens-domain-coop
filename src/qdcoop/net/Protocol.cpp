@@ -607,4 +607,18 @@ bool Decode(const uint8_t* data, size_t size, MsgLook& out) {
     });
 }
 
+std::vector<uint8_t> Encode(const MsgLevelList& m) {
+    ByteWriter w = Begin(MsgType::LevelList, 8 + m.path.size());
+    w.U8(m.ownerSlot);
+    w.U8(m.flags);
+    w.Str(CappedPath(m.path, kMaxLevelListPathBytes, "LevelList path"));
+    return w.Take();
+}
+bool Decode(const uint8_t* data, size_t size, MsgLevelList& out) {
+    return DecodeInto(data, size, MsgType::LevelList, out, [](ByteReader& r, MsgLevelList& m) {
+        return ReadSlot(r, m.ownerSlot) && r.U8(m.flags) && (m.flags & ~kLevelListFromTriggers) == 0 &&
+               r.Str(m.path, kMaxLevelListPathBytes);
+    });
+}
+
 }  // namespace qd::net

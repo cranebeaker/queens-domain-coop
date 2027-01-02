@@ -10,7 +10,7 @@
 
 namespace qd::net {
 
-constexpr uint16_t kProtocolVersion = 17;   // v17: EnemyBlob (46) removed; v16: key items shared again, KeyUsed, WorldFlags i<guid><item> (what a key holder holds); v15: Character versions, Where/Here; v14: Voice (proximity chat); v13: Look (avatar head); v12: Character (host keeps friends' characters); v11: Party Gift (shared items); v10: Lobby (waiting room: ready up, the host's save start); v9: HpScale carries enemy damage (difficulty); v8: Party (revive, party rest, trading); v7: Call (boss / arena Blueprint calls); v6: WorldFlags in use, Hazard; v5: EnemyBlob, EnemyEvent Interacted (v4: Woke/CustomAttack, EnemyState flag bit4)
+constexpr uint16_t kProtocolVersion = 18;   // v18: LevelList (72, active UFS_LevelList sync for cross-region teleports); v17: EnemyBlob (46) removed; v16: key items shared again, KeyUsed, WorldFlags i<guid><item> (what a key holder holds); v15: Character versions, Where/Here; v14: Voice (proximity chat); v13: Look (avatar head); v12: Character (host keeps friends' characters); v11: Party Gift (shared items); v10: Lobby (waiting room: ready up, the host's save start); v9: HpScale carries enemy damage (difficulty); v8: Party (revive, party rest, trading); v7: Call (boss / arena Blueprint calls); v6: WorldFlags in use, Hazard; v5: EnemyBlob, EnemyEvent Interacted (v4: Woke/CustomAttack, EnemyState flag bit4)
 constexpr int      kMaxPlayers = 4;
 constexpr size_t   kMaxNameBytes = 72;    // UTF-8, 24 CJK chars
 constexpr size_t   kMaxItemPathBytes = 256;   // MsgEquip::itemPath
@@ -21,6 +21,7 @@ enum class MsgType : uint8_t {
     EnemyStates = 40, EnemyEvent, DamageRequest, EnemyOwner = 45, EnemyMontage = 47,   // 46 was EnemyBlob (until v16)
     WorldFlags = 60, InteractRequest, InteractResult, HpScale, Summon, Hazard = 65, Call = 66, Party = 67, Lobby = 68, Character = 69, Look = 70,
     Voice = 71,   // [71][voice wire bytes] (qdcoop/voice/voice_wire.h), unreliable; the host relays (sync/Voice.cpp)
+    LevelList = 72,   // active UFS_LevelList path + trigger flag (sync/Summon.cpp), reliable; host relays
     Heartbeat = 250,   // consumed by Session
 };
 static_assert(kProbeByte == static_cast<uint8_t>(MsgType::Heartbeat), "the transports' session probe is a Heartbeat");
@@ -218,6 +219,14 @@ struct MsgCharacter {
 constexpr uint8_t kLookHeads = 7;
 struct MsgLook { uint8_t slot = 0, head = 0; };
 
+// ---- active streaming region (UFS_LevelList) for cross-region teleports ----
+// Sent reliably on change, on session start, on world unload (path = ""), and to newcomers. Host rewrites ownerSlot
+// with the verified sender and relays to other clients. flags: bit0 (kLevelListFromTriggers) = ActiveList came from
+// TriggerLevelListStack; all other bits must be 0. path <= kMaxLevelListPathBytes.
+constexpr uint8_t kLevelListFromTriggers = 1;
+constexpr size_t  kMaxLevelListPathBytes = 256;
+struct MsgLevelList { uint8_t ownerSlot = 0, flags = 0; std::string path; };
+
 // ---- codec ----
 MsgType PeekType(const uint8_t* data, size_t size);   // returns (MsgType)0 if size == 0
 // Reads only [u8 Hello][u16 protocol] of a Hello, so a host can answer a Hello of another protocol version (which it
@@ -230,7 +239,7 @@ bool PeekHelloProtocol(const uint8_t* data, size_t size, uint16_t& protocol);
 QD_MSG(MsgHello) QD_MSG(MsgReject) QD_MSG(MsgWelcome) QD_MSG(MsgPeerJoined) QD_MSG(MsgPeerLeft) QD_MSG(MsgNameChanged)
 QD_MSG(MsgPlayerState) QD_MSG(MsgPlayerEvent) QD_MSG(MsgEquip)
 QD_MSG(MsgEnemyStates) QD_MSG(MsgEnemyEvent) QD_MSG(MsgDamageRequest) QD_MSG(MsgEnemyOwner) QD_MSG(MsgEnemyMontage)
-QD_MSG(MsgWorldFlags) QD_MSG(MsgInteractRequest) QD_MSG(MsgInteractResult) QD_MSG(MsgHpScale) QD_MSG(MsgSummon) QD_MSG(MsgHazard) QD_MSG(MsgCall) QD_MSG(MsgParty) QD_MSG(MsgLobby) QD_MSG(MsgCharacter) QD_MSG(MsgLook)
+QD_MSG(MsgWorldFlags) QD_MSG(MsgInteractRequest) QD_MSG(MsgInteractResult) QD_MSG(MsgHpScale) QD_MSG(MsgSummon) QD_MSG(MsgHazard) QD_MSG(MsgCall) QD_MSG(MsgParty) QD_MSG(MsgLobby) QD_MSG(MsgCharacter) QD_MSG(MsgLook) QD_MSG(MsgLevelList)
 #undef QD_MSG
 
 // Splits a large enemy snapshot into several complete MsgEnemyStates messages, each <= maxBytes when encoded

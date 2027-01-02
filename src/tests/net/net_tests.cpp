@@ -113,6 +113,9 @@ bool Eq(const MsgHpScale& a, const MsgHpScale& b) {
 bool Eq(const MsgSummon& a, const MsgSummon& b) {
     return Eq(a.pos, b.pos) && a.yaw == b.yaw && a.areaName == b.areaName;
 }
+bool Eq(const MsgLevelList& a, const MsgLevelList& b) {
+    return a.ownerSlot == b.ownerSlot && a.flags == b.flags && a.path == b.path;
+}
 
 // Encode -> Decode must round-trip; every strict prefix (incl. "truncated by 1 byte") and a trailing extra byte must fail.
 template <class T>
@@ -314,7 +317,7 @@ void TestRoundTrips() {
     notify.flags = kDamageHitNotifyOnly;
     RoundTrip("DamageRequest(notify)", notify, MsgType::DamageRequest);
 
-    CHECK(kProtocolVersion == 17);   // v17: EnemyBlob removed (the full history is in Protocol.h)
+    CHECK(kProtocolVersion == 18);   // v18: LevelList (the full history is in Protocol.h)
     CHECK(static_cast<uint8_t>(MsgType::EnemyOwner) == 45);
     MsgEnemyOwner eo;
     eo.enemyId = 0x0123456789ABCDEFull;
@@ -354,6 +357,42 @@ void TestRoundTrips() {
     su.yaw = 90.f;
     su.areaName = "300_LIB";
     RoundTrip("Summon", su, MsgType::Summon);
+    {
+        CHECK(static_cast<uint8_t>(MsgType::LevelList) == 72);
+        MsgLevelList ll;
+        ll.ownerSlot = 2;
+        ll.flags = kLevelListFromTriggers;
+        ll.path = "/Game/RuinsLevel/Maps/LevelLists/Mausoleum.Mausoleum";
+        RoundTrip("LevelList", ll, MsgType::LevelList);
+        RoundTrip("LevelList(empty)", MsgLevelList{0, 0, ""}, MsgType::LevelList);
+
+        MsgLevelList r;
+        std::vector<uint8_t> b = Encode(ll);
+        b[1] = kMaxPlayers;   // bad slot
+        CHECK(!Decode(b.data(), b.size(), r));
+        b = Encode(ll);
+        b[2] = 2;   // unknown flag bit
+        CHECK(!Decode(b.data(), b.size(), r));
+
+        // Exact max path length succeeds.
+        const std::string exact(kMaxLevelListPathBytes, 'a');
+        b = Encode(MsgLevelList{1, 0, exact});
+        CHECK(Decode(b.data(), b.size(), r) && r.ownerSlot == 1 && r.flags == 0 && r.path == exact);
+
+        // Over-long path on Encode is sent empty (never truncated mid-asset-path).
+        const std::string tooLong(kMaxLevelListPathBytes + 1, 'x');
+        b = Encode(MsgLevelList{1, kLevelListFromTriggers, tooLong});
+        CHECK(Decode(b.data(), b.size(), r) && r.path.empty());
+
+        // Over-long path on the wire is rejected by Decode.
+        ByteWriter w;
+        w.U8(static_cast<uint8_t>(MsgType::LevelList));
+        w.U8(0);
+        w.U8(0);
+        w.U16(static_cast<uint16_t>(tooLong.size()));
+        w.Bytes(tooLong.data(), tooLong.size());
+        CHECK(!Decode(w.Buffer().data(), w.Size(), r));
+    }
     {
         MsgHazard hz;
         hz.enemyId = 0x1122334455667788ull;
